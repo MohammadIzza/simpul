@@ -356,7 +356,7 @@ $N(\cdot)$ adalah normalisasi min–max atas semua ruas di area kajian.
 
 ---
 
-## 🚀 Mulai cepat
+## 🚀 Cara Menjalankan
 
 > [!TIP]
 > Prasyarat: **Docker Engine** dan **Docker Compose**. Sisanya berjalan di dalam kontainer.
@@ -605,8 +605,6 @@ simpul/
 ---
 
 ## 👥 Meet the Team
-
-<p align="center"><i>Orang-orang di balik SIMPUL</i></p>
 
 <table align="center">
   <tr>
