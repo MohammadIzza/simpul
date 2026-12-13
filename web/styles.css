@@ -63,7 +63,7 @@ a { color: inherit; }
   border-radius: 16px;
 }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.brand-mark { width: 34px; height: 34px; padding: 7px; color: #fff; background: var(--primer); border-radius: 10px; flex: none; }
+.brand-mark { width: 34px; height: 34px; padding: 5px; object-fit: contain; display: block; color: #fff; background: var(--primer); border-radius: 10px; flex: none; }
 .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.04em; }
 .brand p { font-size: 11px; color: var(--teks-tersier); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
