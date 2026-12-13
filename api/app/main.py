@@ -1,27 +1,18 @@
-"""Titik masuk utama aplikasi FastAPI SIMPUL."""
+"""Titik masuk FastAPI SIMPUL."""
 
 from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.analisis import muat_graf
 from app.db import close_pool, init_pool
-from app.graf import graph_engine
-from app.routers import (
-    admin,
-    desa,
-    gunung_api,
-    health,
-    layers,
-    meta,
-    prioritas,
-    ruas,
-    simulasi,
-    tiles,
-)
+from app.routers import analisis, gunung_api, spasial, umum
 from app.scheduler import start_scheduler, stop_scheduler
 from app.settings import get_settings
 
@@ -31,49 +22,62 @@ logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
     format="%(asctime)s [%(name)s] %(levelname)s %(message)s",
 )
+# httpx/httpcore mencatat URL lengkap per request; URL login MAGMA memuat secret_key sebagai query parameter,
+# jadi log tingkat INFO dari pustaka ini dimatikan agar kredensial tidak pernah tertulis ke log.
+for _nama in ("httpx", "httpcore"):
+    logging.getLogger(_nama).setLevel(logging.WARNING)
 logger = logging.getLogger("simpul.main")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    logger.info("Menyalakan SIMPUL API v%s (env=%s)...", settings.app_version, settings.app_env)
-    pool = await init_pool(settings)
+    logger.info("Menyalakan SIMPUL API v%s...", settings.app_version)
+    await init_pool(settings)
     try:
-        await graph_engine.load_from_db(pool)
-    except Exception as exc:
-        logger.exception("Gagal memuat graf jalan awal dari PostGIS: %s", exc)
-
+        await muat_graf()
+    except Exception:  # noqa: BLE001 — API tetap menyala; /api/health melaporkan graf belum siap
+        logger.exception("Graf jalan belum bisa dimuat (ETL belum dijalankan?)")
     start_scheduler(settings)
     try:
         yield
     finally:
         stop_scheduler()
         await close_pool()
-        logger.info("SIMPUL API berhenti dengan bersih.")
 
 
 app = FastAPI(
-    title=settings.app_name,
+    title="SIMPUL API",
     version=settings.app_version,
     description=(
-        "Sistem Analisis Keterputusan Jaringan Jalan & Integrasi Data Gunung Api MAGMA Indonesia "
-        "(100% Open-Source: PostGIS ST_AsMVT, NetworkX, MapLibre GL JS, Protomaps PMTiles)."
+        "Analisis keterputusan jaringan jalan dan prioritas mitigasi, terintegrasi status gunung api "
+        "MAGMA Indonesia. Semua respons JSON memakai amplop {data, meta}."
     ),
-    default_response_class=ORJSONResponse,
     lifespan=lifespan,
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
 )
 
-# Daftarkan seluruh router modular
-app.include_router(health.router)
-app.include_router(meta.router)
+_KODE_GALAT = {400: "parameter_tidak_valid", 401: "tidak_berwenang", 404: "tidak_ditemukan", 503: "belum_siap"}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _galat_http(_req: Request, exc: StarletteHTTPException):
+    error = getattr(exc, "error", None) or _KODE_GALAT.get(exc.status_code, "galat")
+    body = {"error": error}
+    if exc.detail and exc.detail != error:
+        body["detail"] = exc.detail
+    return JSONResponse(body, status_code=exc.status_code)
+
+
+@app.exception_handler(RequestValidationError)
+async def _galat_validasi(_req: Request, exc: RequestValidationError):
+    detail = "; ".join(f"{'.'.join(str(x) for x in e['loc'][1:])}: {e['msg']}" for e in exc.errors())
+    return JSONResponse({"error": "parameter_tidak_valid", "detail": detail}, status_code=400)
+
+
+app.include_router(umum.router)
 app.include_router(gunung_api.router)
-app.include_router(layers.router)
-app.include_router(tiles.router)
-app.include_router(desa.router)
-app.include_router(ruas.router)
-app.include_router(simulasi.router)
-app.include_router(prioritas.router)
-app.include_router(admin.router)
+app.include_router(spasial.router)
+app.include_router(analisis.router)
+app.include_router(analisis.admin)

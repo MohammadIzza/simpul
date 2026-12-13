@@ -1,1229 +1,750 @@
-/* global maplibregl, pmtiles */
+/* global maplibregl, pmtiles, basemaps */
+// SIMPUL — antarmuka peta. Semua aset dan data disajikan dari origin sendiri (offline, CSP connect-src 'self').
+
+const ORIGIN = window.location.origin;
+const BASEMAP_FLAVORS = ["light", "dark"];
+const BASEMAP_SWITCH_ZOOM = 8.5;
+const BASEMAP_BG = { light: "#eef0f3", dark: "#1f2933" };
+
+const LABEL_JENIS = {
+  rumah_sakit: "Rumah sakit",
+  puskesmas: "Puskesmas",
+  klinik: "Klinik",
+  sekolah: "Sekolah",
+  titik_kumpul: "Titik kumpul",
+  shelter: "Shelter",
+  kantor_pemerintah: "Kantor pemerintah",
+};
+const WARNA_JENIS = {
+  rumah_sakit: "#dc2626",
+  puskesmas: "#3b82f6",
+  klinik: "#06b6d4",
+  sekolah: "#a855f7",
+  titik_kumpul: "#22c55e",
+  shelter: "#16a34a",
+  kantor_pemerintah: "#737373",
+};
+const LABEL_BOBOT = {
+  pop: "Penduduk terisolasi",
+  faskes: "Fasilitas terputus",
+  bahaya: "Paparan bahaya",
+  detour: "Tambahan waktu tempuh",
+  jembatan: "Jembatan",
+};
+const BOBOT_CADANGAN = { pop: 0.35, faskes: 0.2, bahaya: 0.2, detour: 0.15, jembatan: 0.1 };
+
+const LAPISAN = [
+  { id: "zona", label: "Radius rekomendasi MAGMA", sw: "sw-zone", layers: ["zona-fill", "zona-line"] },
+  { id: "ruas", label: "Ruas jalan (skor)", sw: "sw-ruas", layers: ["ruas-casing", "ruas-line"] },
+  { id: "desa", label: "Batas desa", sw: "sw-desa", layers: ["desa-fill", "desa-line", "desa-label"] },
+  { id: "fasilitas", label: "Fasilitas", sw: "sw-fas", layers: ["fasilitas-circle"] },
+  { id: "gunung", label: "Gunung api (MAGMA)", sw: "sw-gunung", layers: ["gunung-circle", "gunung-label"] },
+];
 
 const state = {
   map: null,
   meta: null,
-  hasBasemapPmtiles: false,
-  activeBasemap: "satellite", // "satellite" | "dark" | "osm"
-  activeRegion: "MER", // "ALL" | "MER" | "SEM" | "SIN" | "KEL" | "AGU"
-  pickMode: true,
-  rightTab: "desa", // "desa" | "ruas" | "gunung"
-  desaRiskFilter: "all", // "all" | "kritis" | "tinggi"
-  selectedRuas: new Map(), // ruas_id -> { ruas_id, nama }
-  ruasGeoJsonIndex: new Map(),
-  desaList: [],
-  ruasList: [],
-  gunungList: [],
-  lastSimulation: null,
-  layerVisibility: {
-    hazard: true,
-    roads: true,
-    settlements: true,
-    fasilitas: true,
-  },
+  adaBasemap: false,
+  basemap: "light",
+  aoi: null, // kode AOI aktif; null = semua
+  jenis: new Set(),
+  bobot: { ...BOBOT_CADANGAN },
+  prioritas: [],
+  ruasAktif: null,
+  desaAktif: null,
+  versiTile: "0",
 };
 
-const REGION_VIEWS = {
-  ALL: { center: [108.5, -3.5], zoom: 4.5, label: "Seluruh Wilayah Gunung Api Indonesia (5 Koridor)" },
-  MER: { center: [110.435, -7.625], zoom: 11.4, label: "Gunung Merapi — Kabupaten Sleman, DI Yogyakarta" },
-  SEM: { center: [113.020, -8.165], zoom: 10.6, label: "Gunung Semeru — Kabupaten Lumajang, Jawa Timur" },
-  SIN: { center: [98.430, 3.145], zoom: 11.0, label: "Gunung Sinabung — Kabupaten Karo, Sumatera Utara" },
-  KEL: { center: [112.220, -7.935], zoom: 10.5, label: "Gunung Kelud — Kabupaten Kediri & Blitar, Jawa Timur" },
-  AGU: { center: [115.510, -8.395], zoom: 10.8, label: "Gunung Agung — Kabupaten Karangasem, Bali" },
+/* ===================== util ===================== */
+const $ = (id) => document.getElementById(id);
+const nf = new Intl.NumberFormat("id-ID");
+const fmt = (v, d = 0) =>
+  v === null || v === undefined || Number.isNaN(v)
+    ? "–"
+    : new Intl.NumberFormat("id-ID", { maximumFractionDigits: d, minimumFractionDigits: 0 }).format(v);
+const fmtMenit = (s) => (s === null || s === undefined ? "–" : `${fmt(s / 60, s < 600 ? 1 : 0)} mnt`);
+const fmtWaktu = (t) => {
+  if (!t) return "–";
+  const d = new Date(t);
+  return Number.isNaN(d.getTime())
+    ? String(t)
+    : d.toLocaleString("id-ID", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
 };
-
-const BASEMAP_LAYERS = {
-  satellite: ["bm-satellite", "bm-sat-roads", "bm-sat-labels"],
-  dark: ["bm-dark"],
-  osm: ["bm-osm"],
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const LABEL_HIGHWAY = {
+  motorway: "Jalan tol", trunk: "Jalan arteri", primary: "Jalan primer", secondary: "Jalan sekunder",
+  tertiary: "Jalan tersier", unclassified: "Jalan desa", residential: "Jalan lingkungan",
+  living_street: "Jalan lingkungan", track: "Jalan tanah", service: "Jalan akses",
 };
+const jenisJalan = (h) => LABEL_HIGHWAY[String(h || "").replace(/_link$/, "")] || "Jalan";
+// Ruas tak bernama di OSM diberi label jenis jalan + desa lokasinya
+const namaRuas = (r) =>
+  r?.nama || `${r?.is_jembatan ? "Jembatan" : jenisJalan(r?.highway)}${r?.desa ? ` di ${r.desa}` : " tanpa nama"}`;
 
-const LAYER_GROUPS = {
-  hazard: ["zona-bahaya-fill", "zona-bahaya-outline", "gunung-halo", "gunung-circle"],
-  roads: ["ruas-casing", "ruas-line", "ruas-bridge-marker"],
-  settlements: ["desa-fill", "desa-outline"],
-  fasilitas: ["fasilitas-circle"],
-};
-
-function fmtNum(val) {
-  if (val === null || val === undefined) return "-";
-  return new Intl.NumberFormat("en-US").format(val);
-}
-
-function fmtMeters(m) {
-  if (m === null || m === undefined) return "-";
-  if (m >= 1000) return `${(m / 1000).toFixed(2)} km`;
-  return `${Math.round(m)} m`;
-}
-
-async function fetchJson(url, options = {}) {
-  const res = await fetch(url, options);
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`HTTP ${res.status}: ${errText}`);
+class GalatApi extends Error {
+  constructor(status, kode, detail) {
+    super(detail || kode || `HTTP ${status}`);
+    this.status = status;
+    this.kode = kode;
   }
-  return res.json();
 }
 
-async function checkLocalPmtiles() {
-  const badge = document.getElementById("pmtiles-badge");
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    ...opts,
+    headers: { Accept: "application/json", ...(opts.body ? { "Content-Type": "application/json" } : {}), ...(opts.headers || {}) },
+  });
+  let body = null;
+  try {
+    body = await res.json();
+  } catch {
+    /* tanpa badan JSON */
+  }
+  if (!res.ok) throw new GalatApi(res.status, body?.error, body?.detail);
+  return body;
+}
+
+function sibuk(teks) {
+  $("map-busy").classList.toggle("hidden", !teks);
+  if (teks) $("map-busy-text").textContent = teks;
+}
+
+function kelasLevel(status) {
+  const s = String(status || "").toLowerCase();
+  if (s.includes("awas") || s.includes("iv")) return "lv4";
+  if (s.includes("siaga") || s.includes("iii")) return "lv3";
+  if (s.includes("waspada") || s.includes("ii")) return "lv2";
+  if (s.includes("normal") || s.includes("level i")) return "lv1";
+  return "";
+}
+
+/* ===================== basemap lokal ===================== */
+async function cekPmtiles() {
   try {
     const res = await fetch("/basemap/aoi.pmtiles", { method: "HEAD" });
-    if (res.ok) {
-      state.hasBasemapPmtiles = true;
-      badge.textContent = "Satellite + Local PMTiles + PostGIS MVT";
-      return true;
-    }
+    state.adaBasemap = res.ok;
   } catch {
-    // lanjutkan dengan basemap publik gratis + PostGIS MVT
+    state.adaBasemap = false;
   }
-  state.hasBasemapPmtiles = false;
-  badge.textContent = "Satellite Imagery + PostGIS MVT";
-  return false;
 }
 
-function buildMapStyle(origin) {
-  const sources = {
-    esri_satellite: {
-      type: "raster",
-      tiles: [
-        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-      ],
-      tileSize: 256,
-      maxzoom: 18,
-      attribution: "Tiles &copy; Esri &mdash; Esri, Maxar, Earthstar Geographics",
-    },
-    esri_roads: {
-      type: "raster",
-      tiles: [
-        "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}",
-      ],
-      tileSize: 256,
-      maxzoom: 18,
-    },
-    esri_labels: {
-      type: "raster",
-      tiles: [
-        "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-      ],
-      tileSize: 256,
-      maxzoom: 18,
-    },
-    carto_dark: {
-      type: "raster",
-      tiles: [
-        "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png",
-        "https://b.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png",
-        "https://c.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png",
-      ],
-      tileSize: 256,
-      maxzoom: 19,
-      attribution: "&copy; OpenStreetMap contributors &copy; CARTO",
-    },
-    osm_standard: {
-      type: "raster",
-      tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
-      tileSize: 256,
-      maxzoom: 19,
-      attribution: "&copy; OpenStreetMap contributors",
-    },
-    desa: {
-      type: "vector",
-      tiles: [`${origin}/tiles/desa/{z}/{x}/{y}.mvt`],
-      minzoom: 5,
-      maxzoom: 16,
-    },
-    zona_bahaya: {
-      type: "vector",
-      tiles: [`${origin}/tiles/zona_bahaya/{z}/{x}/{y}.mvt`],
-      minzoom: 4,
-      maxzoom: 16,
-    },
-    ruas_jalan: {
-      type: "vector",
-      tiles: [`${origin}/tiles/ruas_jalan/{z}/{x}/{y}.mvt`],
-      minzoom: 6,
-      maxzoom: 16,
-    },
-    fasilitas: {
-      type: "vector",
-      tiles: [`${origin}/tiles/fasilitas/{z}/{x}/{y}.mvt`],
-      minzoom: 6,
-      maxzoom: 16,
-    },
-    gunung_api: {
-      type: "vector",
-      tiles: [`${origin}/tiles/gunung_api/{z}/{x}/{y}.mvt`],
-      minzoom: 3,
-      maxzoom: 16,
-    },
-    simulasi_highlight: {
-      type: "geojson",
-      data: { type: "FeatureCollection", features: [] },
-    },
-    rute_evakuasi: {
-      type: "geojson",
-      data: { type: "FeatureCollection", features: [] },
-    },
-  };
+function lapisanBasemap() {
+  if (!state.adaBasemap || typeof basemaps === "undefined") return [];
+  const out = [];
+  for (const flavor of BASEMAP_FLAVORS) {
+    const vis = flavor === state.basemap ? "visible" : "none";
+    for (const [src, minz] of [
+      ["pm_indonesia", 0],
+      ["pm_aoi", BASEMAP_SWITCH_ZOOM],
+    ]) {
+      for (const l of basemaps.layers(src, basemaps.namedFlavor(flavor), { lang: "id" })) {
+        if (l.type === "background") continue;
+        // Label dari arsip Indonesia hanya di zoom rendah agar tidak dobel dengan arsip AOI
+        const atas = src === "pm_indonesia" && l.type === "symbol" ? BASEMAP_SWITCH_ZOOM : 24;
+        const lo = Math.max(l.minzoom ?? 0, minz);
+        const hi = Math.min(l.maxzoom ?? 24, atas);
+        if (lo >= hi) continue;
+        out.push({ ...l, id: `bm-${flavor}-${src}-${l.id}`, minzoom: lo, maxzoom: hi, layout: { ...(l.layout || {}), visibility: vis } });
+      }
+    }
+  }
+  return out;
+}
 
+function setBasemap(mode) {
+  if (!BASEMAP_FLAVORS.includes(mode)) return;
+  state.basemap = mode;
+  document.querySelectorAll("[data-basemap]").forEach((b) => b.classList.toggle("active", b.dataset.basemap === mode));
+  const map = state.map;
+  if (!map || !map.isStyleLoaded()) return;
+  map.setPaintProperty("background", "background-color", BASEMAP_BG[mode]);
+  for (const layer of map.getStyle().layers) {
+    const m = /^bm-(dark|light)-/.exec(layer.id);
+    if (m) map.setLayoutProperty(layer.id, "visibility", m[1] === mode ? "visible" : "none");
+  }
+  map.setSprite(`${ORIGIN}/vendor/sprites/${mode}`);
+  const halo = mode === "dark" ? "#111111" : "#ffffff";
+  const teks = mode === "dark" ? "#f5f5f5" : "#111111";
+  for (const id of ["gunung-label", "desa-label"]) {
+    map.setPaintProperty(id, "text-halo-color", halo);
+    map.setPaintProperty(id, "text-color", teks);
+  }
+}
+
+/* ===================== gaya peta ===================== */
+function urlTile(layer) {
+  return `${ORIGIN}/tiles/${layer}/{z}/{x}/{y}.pbf?v=${state.versiTile}`;
+}
+
+const KOSONG = { type: "FeatureCollection", features: [] };
+
+function gayaPeta() {
+  const sources = {
+    ruas: { type: "vector", tiles: [urlTile("ruas")], minzoom: 8, maxzoom: 15 },
+    desa: { type: "vector", tiles: [urlTile("desa")], minzoom: 8, maxzoom: 15 },
+    zona: { type: "vector", tiles: [urlTile("zona")], minzoom: 5, maxzoom: 14 },
+    fasilitas: { type: "vector", tiles: [urlTile("fasilitas")], minzoom: 9, maxzoom: 15 },
+    gunung: { type: "vector", tiles: [urlTile("gunung")], minzoom: 3, maxzoom: 12 },
+    "sim-sisi": { type: "geojson", data: KOSONG },
+    "sim-desa": { type: "geojson", data: KOSONG },
+    "sim-putus": { type: "geojson", data: KOSONG },
+    "pilih-desa": { type: "geojson", data: KOSONG },
+  };
+  if (state.adaBasemap) {
+    sources.pm_indonesia = {
+      type: "vector",
+      url: `pmtiles://${ORIGIN}/basemap/indonesia.pmtiles`,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &middot; Protomaps',
+    };
+    sources.pm_aoi = { type: "vector", url: `pmtiles://${ORIGIN}/basemap/aoi.pmtiles` };
+  }
+  const skorWarna = ["interpolate", ["linear"], ["get", "skor"], 0, "#a3a3a3", 0.25, "#fbbf24", 0.5, "#f97316", 0.75, "#dc2626", 1, "#7f1d1d"];
   const layers = [
+    { id: "background", type: "background", paint: { "background-color": BASEMAP_BG[state.basemap] } },
+    ...lapisanBasemap(),
+    { id: "zona-fill", type: "fill", source: "zona", "source-layer": "zona", paint: { "fill-color": "#f43f5e", "fill-opacity": 0.08 } },
+    { id: "zona-line", type: "line", source: "zona", "source-layer": "zona", paint: { "line-color": "#f43f5e", "line-width": 1.4, "line-dasharray": [3, 2] } },
+    { id: "desa-fill", type: "fill", source: "desa", "source-layer": "desa", paint: { "fill-color": "#000", "fill-opacity": 0 } },
+    { id: "desa-line", type: "line", source: "desa", "source-layer": "desa", paint: { "line-color": "#737373", "line-width": ["interpolate", ["linear"], ["zoom"], 9, 0.3, 14, 1], "line-opacity": 0.6 } },
+    { id: "sim-desa-fill", type: "fill", source: "sim-desa", paint: { "fill-color": ["match", ["get", "status"], "penuh", "#dc2626", "#f97316"], "fill-opacity": 0.14 } },
+    { id: "sim-desa-line", type: "line", source: "sim-desa", paint: { "line-color": ["match", ["get", "status"], "penuh", "#dc2626", "#f97316"], "line-width": 1.5 } },
+    { id: "pilih-desa-line", type: "line", source: "pilih-desa", paint: { "line-color": "#0d0d0d", "line-width": 2.5 } },
     {
-      id: "background",
-      type: "background",
-      paint: { "background-color": "#0e1726" },
-    },
-    // Basemap 1: Satelit Esri World Imagery + Reference Roads & Labels (Default)
-    {
-      id: "bm-satellite",
-      type: "raster",
-      source: "esri_satellite",
-      layout: { visibility: "visible" },
-    },
-    {
-      id: "bm-sat-roads",
-      type: "raster",
-      source: "esri_roads",
-      layout: { visibility: "visible" },
-      paint: { "raster-opacity": 0.65 },
+      id: "ruas-casing", type: "line", source: "ruas", "source-layer": "ruas",
+      filter: [">", ["get", "skor"], 0],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": "#ffffff", "line-width": ["interpolate", ["linear"], ["zoom"], 9, 1.5, 14, 6], "line-opacity": 0.9 },
     },
     {
-      id: "bm-sat-labels",
-      type: "raster",
-      source: "esri_labels",
-      layout: { visibility: "visible" },
-      paint: { "raster-opacity": 0.92 },
+      id: "ruas-line", type: "line", source: "ruas", "source-layer": "ruas",
+      layout: { "line-cap": "round", "line-join": "round", "line-sort-key": ["get", "skor"] },
+      paint: {
+        "line-color": skorWarna,
+        "line-width": ["interpolate", ["linear"], ["zoom"], 9, ["case", [">", ["get", "skor"], 0.2], 1.6, 0.6], 14, ["case", [">", ["get", "skor"], 0.2], 4.5, 2]],
+        "line-opacity": ["case", [">", ["get", "skor"], 0], 0.95, 0.55],
+      },
     },
-    // Basemap 2: Dark Tactical Map (CARTO Dark Matter)
+    { id: "sim-sisi-line", type: "line", source: "sim-sisi", paint: { "line-color": "#6366f1", "line-width": 2.5, "line-opacity": 0.85 } },
+    { id: "sim-putus-halo", type: "line", source: "sim-putus", layout: { "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": 10 } },
+    { id: "sim-putus-line", type: "line", source: "sim-putus", layout: { "line-cap": "round" }, paint: { "line-color": "#0d0d0d", "line-width": 5, "line-dasharray": [1.2, 0.8] } },
     {
-      id: "bm-dark",
-      type: "raster",
-      source: "carto_dark",
-      layout: { visibility: "none" },
+      id: "fasilitas-circle", type: "circle", source: "fasilitas", "source-layer": "fasilitas",
+      paint: {
+        "circle-color": ["match", ["get", "jenis"], ...Object.entries(WARNA_JENIS).flat(), "#737373"],
+        "circle-radius": ["interpolate", ["linear"], ["zoom"], 9, 2.5, 14, 6],
+        "circle-stroke-color": "#ffffff",
+        "circle-stroke-width": 1.5,
+      },
     },
-    // Basemap 3: OpenStreetMap Standard
     {
-      id: "bm-osm",
-      type: "raster",
-      source: "osm_standard",
-      layout: { visibility: "none" },
+      id: "desa-label", type: "symbol", source: "desa", "source-layer": "desa", minzoom: 12,
+      layout: { "text-field": ["get", "nama"], "text-font": ["Noto Sans Regular"], "text-size": 11 },
+      paint: { "text-color": "#111111", "text-halo-color": "#ffffff", "text-halo-width": 1.4 },
+    },
+    { id: "gunung-circle", type: "circle", source: "gunung", "source-layer": "gunung", paint: { "circle-color": "#0d0d0d", "circle-radius": 6, "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 } },
+    {
+      id: "gunung-label", type: "symbol", source: "gunung", "source-layer": "gunung",
+      layout: {
+        "text-field": ["format", ["get", "nama"], { "font-scale": 1 }, "\n", {}, ["get", "status_mentah"], { "font-scale": 0.8 }],
+        "text-font": ["Noto Sans Medium"],
+        "text-size": 12,
+        "text-offset": [0, 1.1],
+        "text-anchor": "top",
+      },
+      paint: { "text-color": "#111111", "text-halo-color": "#ffffff", "text-halo-width": 1.6 },
     },
   ];
-
-  if (state.hasBasemapPmtiles) {
-    sources.protomaps = {
-      type: "vector",
-      url: `pmtiles://${origin}/basemap/aoi.pmtiles`,
-      attribution: "&copy; OpenStreetMap &bull; Protomaps",
-    };
-  }
-
-  layers.push(
-    {
-      id: "desa-fill",
-      type: "fill",
-      source: "desa",
-      "source-layer": "desa",
-      paint: {
-        "fill-color": [
-          "interpolate",
-          ["linear"],
-          ["coalesce", ["get", "skor_risiko"], 0],
-          0,
-          "#10b981",
-          40,
-          "#eab308",
-          65,
-          "#f97316",
-          80,
-          "#ef4444",
-        ],
-        "fill-opacity": 0.22,
-      },
-    },
-    {
-      id: "desa-outline",
-      type: "line",
-      source: "desa",
-      "source-layer": "desa",
-      paint: {
-        "line-color": "#f8fafc",
-        "line-width": 1.3,
-        "line-opacity": 0.8,
-        "line-dasharray": [3, 2],
-      },
-    },
-    {
-      id: "zona-bahaya-fill",
-      type: "fill",
-      source: "zona_bahaya",
-      "source-layer": "zona_bahaya",
-      paint: {
-        "fill-color": [
-          "match",
-          ["get", "level_aktivitas"],
-          4,
-          "#dc2626",
-          3,
-          "#f97316",
-          2,
-          "#eab308",
-          "#38bdf8",
-        ],
-        "fill-opacity": 0.2,
-      },
-    },
-    {
-      id: "zona-bahaya-outline",
-      type: "line",
-      source: "zona_bahaya",
-      "source-layer": "zona_bahaya",
-      paint: {
-        "line-color": [
-          "match",
-          ["get", "level_aktivitas"],
-          4,
-          "#ef4444",
-          3,
-          "#fb923c",
-          2,
-          "#facc15",
-          "#38bdf8",
-        ],
-        "line-width": 2.2,
-        "line-dasharray": [4, 3],
-      },
-    },
-    {
-      id: "ruas-casing",
-      type: "line",
-      source: "ruas_jalan",
-      "source-layer": "ruas_jalan",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#020617",
-        "line-opacity": 0.85,
-        "line-width": ["interpolate", ["linear"], ["zoom"], 10, 5.5, 14, 10],
-      },
-    },
-    {
-      id: "ruas-line",
-      type: "line",
-      source: "ruas_jalan",
-      "source-layer": "ruas_jalan",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": [
-          "match",
-          ["get", "kelas_kerentanan"],
-          "kritis",
-          "#ef4444",
-          "tinggi",
-          "#f97316",
-          "sedang",
-          "#facc15",
-          "#22c55e",
-        ],
-        "line-width": ["interpolate", ["linear"], ["zoom"], 10, 3.2, 14, 6.5],
-      },
-    },
-    {
-      id: "ruas-bridge-marker",
-      type: "line",
-      source: "ruas_jalan",
-      "source-layer": "ruas_jalan",
-      filter: ["==", ["get", "is_jembatan_kritis"], true],
-      paint: {
-        "line-color": "#ffffff",
-        "line-width": 1.8,
-        "line-dasharray": [2, 2],
-      },
-    },
-    {
-      id: "rute-evakuasi-line",
-      type: "line",
-      source: "rute_evakuasi",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#22d3ee",
-        "line-width": 5.5,
-        "line-opacity": 0.95,
-      },
-    },
-    {
-      id: "simulasi-cut-line",
-      type: "line",
-      source: "simulasi_highlight",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#ff1744",
-        "line-width": 7.5,
-        "line-dasharray": [1.5, 1.5],
-      },
-    },
-    {
-      id: "fasilitas-circle",
-      type: "circle",
-      source: "fasilitas",
-      "source-layer": "fasilitas",
-      paint: {
-        "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 6, 14, 9],
-        "circle-color": [
-          "match",
-          ["get", "kategori"],
-          "faskes",
-          "#2563eb",
-          "evakuasi",
-          "#10b981",
-          "posko",
-          "#9333ea",
-          "logistik",
-          "#f59e0b",
-          "#cbd5e1",
-        ],
-        "circle-stroke-color": "#ffffff",
-        "circle-stroke-width": 2.2,
-      },
-    },
-    {
-      id: "gunung-halo",
-      type: "circle",
-      source: "gunung_api",
-      "source-layer": "gunung_api",
-      paint: {
-        "circle-radius": 18,
-        "circle-color": "#ef4444",
-        "circle-opacity": 0.34,
-      },
-    },
-    {
-      id: "gunung-circle",
-      type: "circle",
-      source: "gunung_api",
-      "source-layer": "gunung_api",
-      paint: {
-        "circle-radius": 9,
-        "circle-color": [
-          "match",
-          ["get", "level_aktivitas"],
-          4,
-          "#dc2626",
-          3,
-          "#f97316",
-          2,
-          "#eab308",
-          "#38bdf8",
-        ],
-        "circle-stroke-color": "#ffffff",
-        "circle-stroke-width": 2.4,
-      },
-    }
-  );
-
   return {
     version: 8,
-    name: "SIMPUL Decision Support Satellite Map",
+    name: "SIMPUL",
+    glyphs: `${ORIGIN}/vendor/fonts/{fontstack}/{range}.pbf`,
+    sprite: `${ORIGIN}/vendor/sprites/${state.basemap}`,
     sources,
     layers,
   };
 }
 
-function setBasemap(mode) {
-  state.activeBasemap = mode;
-  document.querySelectorAll("[data-basemap]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.basemap === mode);
-  });
-  for (const [key, layerIds] of Object.entries(BASEMAP_LAYERS)) {
-    const vis = key === mode ? "visible" : "none";
-    for (const lid of layerIds) {
-      if (state.map?.getLayer(lid)) {
-        state.map.setLayoutProperty(lid, "visibility", vis);
-      }
+/* ===================== panel kiri ===================== */
+function renderAoi() {
+  const el = $("aoi-switch");
+  const aoi = state.meta?.aoi || [];
+  el.innerHTML = "";
+  const tombol = (kode, label, sub) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.aoi = kode ?? "";
+    b.innerHTML = `${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ""}`;
+    b.classList.toggle("active", (state.aoi ?? "") === (kode ?? ""));
+    b.addEventListener("click", () => pilihAoi(kode));
+    el.appendChild(b);
+  };
+  for (const a of aoi) tombol(a.kode, a.nama.split("—")[0].trim(), a.kode);
+  if (aoi.length > 1) tombol(null, "Semua");
+}
+
+function pilihAoi(kode, terbang = true) {
+  state.aoi = kode;
+  document.querySelectorAll("#aoi-switch button").forEach((b) => b.classList.toggle("active", b.dataset.aoi === (kode ?? "")));
+  renderKpi();
+  if (terbang) {
+    const daftar = (state.meta?.aoi || []).filter((a) => !kode || a.kode === kode);
+    if (daftar.length && state.map) {
+      const b = daftar.reduce((acc, a) => [Math.min(acc[0], a.bbox[0]), Math.min(acc[1], a.bbox[1]), Math.max(acc[2], a.bbox[2]), Math.max(acc[3], a.bbox[3])], [180, 90, -180, -90]);
+      state.map.fitBounds([[b[0], b[1]], [b[2], b[3]]], { padding: 30, duration: 900 });
     }
   }
+  muatPrioritas();
 }
 
-function getScopedDesa() {
-  if (state.activeRegion === "ALL") return state.desaList;
-  return state.desaList.filter((d) => d.kode_gunung_terdekat === state.activeRegion);
+function renderKpi() {
+  const aoi = (state.meta?.aoi || []).filter((a) => !state.aoi || a.kode === state.aoi);
+  const pop = aoi.reduce((s, a) => s + Number(a.penduduk || 0), 0);
+  const desa = aoi.reduce((s, a) => s + Number(a.jumlah_desa || 0), 0);
+  $("kpi-pop").textContent = aoi.length ? nf.format(Math.round(pop)) : "–";
+  $("kpi-desa").textContent = aoi.length ? nf.format(desa) : "–";
+  $("kpi-pop-sub").textContent = aoi.map((a) => a.kabupaten?.join?.(", ") || a.kode).join(" · ") || "WorldPop";
 }
 
-function getScopedRuas() {
-  if (state.activeRegion === "ALL") return state.ruasList;
-  return state.ruasList.filter((r) => r.kode_gunung_terdekat === state.activeRegion);
-}
-
-function updateQuickRoadDropdown() {
-  const selRuas = document.getElementById("quick-road-select");
-  const scoped = getScopedRuas();
-  selRuas.innerHTML =
-    '<option value="">+ Tambah ruas jalan ke simulasi…</option>' +
-    scoped
-      .map(
-        (r) =>
-          `<option value="${r.ruas_id}">#${r.ruas_id} ${r.nama} (Skor ${r.skor_kerentanan}${r.is_jembatan_kritis ? " • Jembatan Kritis" : ""})</option>`
-      )
-      .join("");
-}
-
-function setRegion(regionCode, shouldFly = true) {
-  const code = REGION_VIEWS[regionCode] ? regionCode : "ALL";
-  state.activeRegion = code;
-
-  document.querySelectorAll("[data-region]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.region === code);
-  });
-
-  const selGunung = document.getElementById("select-gunung-focus");
-  if (code !== "ALL" && selGunung) {
-    selGunung.value = code;
-    updateMagmaPanel(code);
-  } else if (state.gunungList.length > 0) {
-    updateMagmaPanel(state.gunungList[0].kode_gunung);
-  }
-
-  document.getElementById("aoi-name").textContent = REGION_VIEWS[code].label;
-  document.getElementById("left-desa-count").textContent = `${getScopedDesa().length} desa`;
-  document.getElementById("left-ruas-count").textContent = `${getScopedRuas().length} ruas`;
-
-  updateQuickRoadDropdown();
-  if (!state.lastSimulation) updateTopKpis(null);
-  renderRightTable();
-
-  if (shouldFly && state.map) {
-    const v = REGION_VIEWS[code];
-    state.map.flyTo({ center: v.center, zoom: v.zoom, duration: 1100 });
+function renderJenis() {
+  const el = $("jenis-chips");
+  el.innerHTML = "";
+  for (const j of state.meta?.jenis_fasilitas || Object.keys(LABEL_JENIS)) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `chip${state.jenis.has(j) ? " on" : ""}`;
+    b.textContent = LABEL_JENIS[j] || j;
+    b.addEventListener("click", () => {
+      if (state.jenis.has(j)) {
+        if (state.jenis.size === 1) return; // minimal satu jenis
+        state.jenis.delete(j);
+      } else state.jenis.add(j);
+      b.classList.toggle("on", state.jenis.has(j));
+      muatPrioritas();
+      if (state.ruasAktif) simulasi(state.ruasAktif, false);
+    });
+    el.appendChild(b);
   }
 }
 
-function updateTopKpis(simData = null) {
-  const kpiExposed = document.getElementById("kpi-exposed");
-  const kpiExposedLabel = document.getElementById("kpi-exposed-label");
-  const kpiRoads = document.getElementById("kpi-critical-roads");
-  const kpiRoadsLabel = document.getElementById("kpi-roads-label");
-  const kpiFac = document.getElementById("kpi-facilities");
-  const kpiFacLabel = document.getElementById("kpi-facilities-label");
+let timerBobot = null;
+function renderBobot() {
+  const el = $("bobot-sliders");
+  el.innerHTML = "";
+  for (const [k, v] of Object.entries(state.bobot)) {
+    const row = document.createElement("div");
+    row.className = "slider-row";
+    row.innerHTML = `<label for="w-${k}">${esc(LABEL_BOBOT[k] || k)}</label><output id="o-${k}">${v.toFixed(2)}</output>
+      <input type="range" id="w-${k}" min="0" max="1" step="0.05" value="${v}" />`;
+    row.querySelector("input").addEventListener("input", (e) => {
+      state.bobot[k] = Number(e.target.value);
+      row.querySelector("output").textContent = state.bobot[k].toFixed(2);
+      clearTimeout(timerBobot);
+      timerBobot = setTimeout(muatPrioritas, 300);
+    });
+    el.appendChild(row);
+  }
+}
 
-  if (simData && simData.ringkasan) {
-    const r = simData.ringkasan;
-    const totalAffected = (r.jiwa_terisolasi || 0) + (r.jiwa_terdampak_detour || 0);
-    kpiExposed.textContent = fmtNum(totalAffected);
-    kpiExposed.classList.toggle("alert", (r.jiwa_terisolasi || 0) > 0);
-    kpiExposedLabel.textContent =
-      r.jiwa_terisolasi > 0
-        ? `Affected (${fmtNum(r.jiwa_terisolasi)} isolated)`
-        : "Population affected";
+function renderLapisan() {
+  const el = $("layer-toggles");
+  el.innerHTML = "";
+  for (const l of LAPISAN) {
+    const lab = document.createElement("label");
+    lab.className = "toggle";
+    lab.innerHTML = `<input type="checkbox" checked /> ${esc(l.label)} <span class="sw ${l.sw}"></span>`;
+    lab.querySelector("input").addEventListener("change", (e) => {
+      for (const id of l.layers) if (state.map?.getLayer(id)) state.map.setLayoutProperty(id, "visibility", e.target.checked ? "visible" : "none");
+    });
+    el.appendChild(lab);
+  }
+}
 
-    kpiRoads.textContent = fmtNum(r.jumlah_ruas_terputus);
-    kpiRoads.classList.add("alert");
-    kpiRoadsLabel.textContent = "Disrupted roads";
-
-    kpiFac.textContent = fmtNum(r.fasilitas_terputus);
-    kpiFac.classList.toggle("alert", (r.fasilitas_terputus || 0) > 0);
-    kpiFacLabel.textContent = "Facilities disconnected";
+function renderSumber() {
+  const el = $("source-list");
+  const ds = state.meta?.dataset || [];
+  if (!ds.length) {
+    el.innerHTML = (state.meta?.atribusi || ["© OpenStreetMap contributors", "MAGMA Indonesia – PVMBG"]).map((a) => `<li>${esc(a)}</li>`).join("");
     return;
   }
-
-  const ring = state.meta?.ringkasan || {};
-  const scopedDesa = getScopedDesa();
-  const scopedRuas = getScopedRuas();
-  const highRiskPop = scopedDesa
-    .filter((d) => Number(d.skor_risiko) >= 65)
-    .reduce((acc, d) => acc + Number(d.populasi || 0), 0);
-  const totalScopedPop = scopedDesa.reduce((acc, d) => acc + Number(d.populasi || 0), 0);
-  const criticalCount = scopedRuas.filter((r) => r.kelas_kerentanan === "kritis" || r.is_jembatan_kritis).length;
-
-  kpiExposed.textContent = fmtNum(highRiskPop || totalScopedPop || ring.total_populasi || 0);
-  kpiExposed.classList.remove("alert");
-  kpiExposedLabel.textContent = "Potentially exposed";
-
-  kpiRoads.textContent = fmtNum(criticalCount || ring.ruas_kritis || 0);
-  kpiRoads.classList.remove("alert");
-  kpiRoadsLabel.textContent = "Critical roads";
-
-  const facApprox = state.activeRegion === "ALL" ? ring.jumlah_fasilitas || 0 : Math.max(3, Math.round(scopedRuas.length / 3));
-  kpiFac.textContent = fmtNum(facApprox);
-  kpiFac.classList.remove("alert");
-  kpiFacLabel.textContent = "Facilities at risk";
+  el.innerHTML = ds
+    .map((d) => `<li><b>${esc(d.nama)}</b> ${d.lisensi ? `· ${esc(d.lisensi)}` : ""}<span class="mono">${esc(d.versi || "")}${d.diunduh_pada ? ` · ${esc(fmtWaktu(d.diunduh_pada))}` : ""}</span></li>`)
+    .join("");
 }
 
-function updateSelectedRuasUI() {
-  const entries = Array.from(state.selectedRuas.values());
-  const valEl = document.getElementById("selected-infra-value");
-  const miniEl = document.getElementById("selected-road-mini");
-  const btnRun = document.getElementById("btn-run-sim");
-  const btnReset = document.getElementById("btn-reset-sim");
-  const statusPill = document.getElementById("sim-status-pill");
-
-  btnRun.disabled = entries.length === 0;
-  btnReset.classList.toggle("hidden", entries.length === 0 && !state.lastSimulation);
-
-  if (entries.length === 0) {
-    valEl.innerHTML = '<span class="muted-placeholder">Belum ada ruas dipilih (klik ruas di peta)</span>';
-    miniEl.textContent = "Klik ruas di peta untuk memilih";
-    if (!state.lastSimulation) {
-      statusPill.className = "status-pill status-normal";
-      statusPill.textContent = "Normal operation";
+async function muatGunung() {
+  const el = $("magma-body");
+  try {
+    const res = await api("/api/gunung-api?aoi_only=true");
+    const daftar = res.data || [];
+    if (!daftar.length) {
+      el.innerHTML = '<p class="muted">Belum ada gunung api di area kajian.</p>';
+      return;
     }
-  } else {
-    valEl.innerHTML = entries
+    el.innerHTML = daftar
       .map(
-        (r) => `
-        <span class="selected-chip-light">
-          <span>${r.nama}</span>
-          <button type="button" data-remove-ruas="${r.ruas_id}" title="Hapus">&times;</button>
-        </span>
-      `
+        (g) => `<div class="gunung" data-kode="${esc(g.kode)}">
+          <div class="gunung-top"><span><span class="gunung-nama">${esc(g.nama)}</span><span class="gunung-kode">${esc(g.kode)}</span></span>
+          <span class="badge ${kelasLevel(g.status)}">${esc(g.status)}</span></div>
+          ${g.rekomendasi ? `<p class="gunung-rek">${esc(g.rekomendasi)}</p>` : ""}
+          <p class="gunung-waktu">Pembaruan MAGMA ${esc(fmtWaktu(g.waktu_pembaruan_magma))}${g.basi ? ' · <span class="badge basi">data basi</span>' : ""}</p>
+        </div>`,
       )
       .join("");
-    miniEl.textContent = `${entries.length} ruas dipilih: ${entries.map((e) => `#${e.ruas_id}`).join(", ")}`;
-
-    if (!state.lastSimulation) {
-      statusPill.className = "status-pill status-pending";
-      statusPill.textContent = `Ready (${entries.length} road${entries.length > 1 ? "s" : ""} selected)`;
-    }
-  }
-
-  valEl.querySelectorAll("[data-remove-ruas]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.selectedRuas.delete(Number(btn.dataset.removeRuas));
-      updateSelectedRuasUI();
+    el.querySelectorAll(".gunung").forEach((card) => {
+      card.addEventListener("click", () => {
+        card.classList.toggle("open");
+        const g = daftar.find((x) => x.kode === card.dataset.kode);
+        if (g?.koordinat && state.map) state.map.flyTo({ center: g.koordinat, zoom: Math.max(state.map.getZoom(), 10.5) });
+      });
     });
-  });
-
-  // Update GeoJSON highlight on map
-  const features = [];
-  for (const r of entries) {
-    const feat = state.ruasGeoJsonIndex.get(r.ruas_id);
-    if (feat) features.push(feat);
+    if (res.meta?.penafian) $("magma-disclaimer").textContent = res.meta.penafian;
+  } catch (e) {
+    el.innerHTML = `<div class="kosong" style="margin:0"><b>Status MAGMA belum tersedia</b>${e.status === 503 ? "Data belum ditarik atau lebih dari 24 jam." : "API tidak terjangkau."} Lihat <a href="https://magma.esdm.go.id" target="_blank" rel="noopener">magma.esdm.go.id</a>.</div>`;
   }
-  const src = state.map?.getSource("simulasi_highlight");
-  if (src) src.setData({ type: "FeatureCollection", features });
 }
 
-function toggleRuasSelection(ruasId, nama) {
-  const id = Number(ruasId);
-  if (state.selectedRuas.has(id)) {
-    state.selectedRuas.delete(id);
-  } else {
-    state.selectedRuas.set(id, { ruas_id: id, nama: nama || `Ruas #${id}` });
-  }
-  updateSelectedRuasUI();
-}
-
-function renderImpactAnalysis(data) {
-  state.lastSimulation = data;
-  const r = data.ringkasan;
-
-  const statusPill = document.getElementById("sim-status-pill");
-  statusPill.className = "status-pill status-disrupted";
-  statusPill.textContent = "Road disrupted";
-
-  const isolatedList = (data.detail_desa || []).filter((d) => d.status === "terisolasi");
-  const detourList = (data.detail_desa || []).filter((d) => d.status === "detour");
-
-  const elSet = document.getElementById("impact-settlements");
-  if (isolatedList.length > 0) {
-    elSet.className = "impact-val danger";
-    elSet.textContent = `${isolatedList.length} desa terisolasi (${isolatedList.map((d) => d.nama).join(", ")})`;
-  } else if (detourList.length > 0) {
-    elSet.className = "impact-val";
-    elSet.textContent = `0 terisolasi, ${detourList.length} desa terdampak detour (${detourList.map((d) => d.nama).join(", ")})`;
-  } else {
-    elSet.className = "impact-val ok";
-    elSet.textContent = "Tidak ada desa yang terisolasi";
-  }
-
-  const elPop = document.getElementById("impact-population");
-  const totalPop = (r.jiwa_terisolasi || 0) + (r.jiwa_terdampak_detour || 0);
-  elPop.className = r.jiwa_terisolasi > 0 ? "impact-val danger" : "impact-val";
-  elPop.textContent =
-    totalPop > 0
-      ? `${fmtNum(r.jiwa_terisolasi)} jiwa terisolasi, ${fmtNum(r.jiwa_terdampak_detour)} jiwa terdampak detour (Skor dampak: ${r.skor_dampak_skenario} / ${r.kelas_dampak})`
-      : "0 jiwa terdampak signifikan";
-
-  const elFac = document.getElementById("impact-facilities");
-  const facs = data.detail_fasilitas_terputus || [];
-  elFac.className = facs.length > 0 ? "impact-val danger" : "impact-val ok";
-  elFac.textContent =
-    facs.length > 0
-      ? `${facs.length} fasilitas terputus (${facs.map((f) => f.nama).join(", ")})`
-      : "Seluruh faskes & posko utama masih terhubung";
-
-  const elRoutes = document.getElementById("impact-routes");
-  if (isolatedList.length > 0 && detourList.length === 0) {
-    elRoutes.className = "impact-val danger";
-    elRoutes.textContent = `Tidak tersedia rute alternatif untuk ${isolatedList.map((d) => d.nama).join(", ")} (komponen graf terpecah ${r.komponen_terpisah_awal} → ${r.komponen_terpisah_akhir})`;
-  } else if (detourList.length > 0) {
-    elRoutes.className = "impact-val";
-    elRoutes.textContent = `Tersedia dengan tambahan jarak rata-rata +${fmtMeters(r.delta_jarak_rata_m)} (maks +${fmtMeters(r.delta_jarak_maks_m)})`;
-  } else {
-    elRoutes.className = "impact-val ok";
-    elRoutes.textContent = "Rute alternatif penuh tersedia tanpa hambatan berarti";
-  }
-
-  updateTopKpis(data);
-  renderRightTable();
-  document.getElementById("btn-reset-sim").classList.remove("hidden");
-}
-
-function resetSimulation() {
-  state.selectedRuas.clear();
-  state.lastSimulation = null;
-  updateSelectedRuasUI();
-  updateTopKpis(null);
-  renderRightTable();
-
-  document.getElementById("impact-settlements").className = "impact-val";
-  document.getElementById("impact-settlements").textContent =
-    "Pilih ruas jalan dan jalankan simulasi untuk menghitung desa terisolasi";
-  document.getElementById("impact-population").className = "impact-val";
-  document.getElementById("impact-population").textContent = "-";
-  document.getElementById("impact-facilities").className = "impact-val";
-  document.getElementById("impact-facilities").textContent = "-";
-  document.getElementById("impact-routes").className = "impact-val";
-  document.getElementById("impact-routes").textContent = "-";
-
-  const ruteSrc = state.map?.getSource("rute_evakuasi");
-  if (ruteSrc) ruteSrc.setData({ type: "FeatureCollection", features: [] });
-}
-
-async function runSimulation() {
-  const ruasIds = Array.from(state.selectedRuas.keys());
-  if (ruasIds.length === 0) return;
-
-  const targetMode = document.getElementById("target-mode").value;
+async function muatHealth() {
+  const el = $("health");
   try {
-    const data = await fetchJson("/api/simulasi/keterputusan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ruas_ids: ruasIds,
-        target_mode: targetMode,
-        simpan_log: true,
+    const res = await api("/api/health");
+    const d = res.data;
+    el.className = `health ${d.status}`;
+    const g = d.graf || {};
+    $("health-text").textContent = g.termuat ? `Graf ${nf.format(g.ruas)} ruas · ${d.status}` : "Graf belum termuat";
+    $("kpi-ruas").textContent = g.termuat ? nf.format(g.ruas) : "–";
+    $("kpi-ruas-sub").textContent = g.termuat ? `${nf.format(g.graph_bridge)} bridge · ${g.versi_graf || "OSM"}` : "OpenStreetMap";
+  } catch (e) {
+    el.className = "health down";
+    $("health-text").textContent = e.status === 503 ? "Basis data tidak siap" : "API tidak terjangkau";
+  }
+}
+
+/* ===================== prioritas ===================== */
+function paramPrioritas(limit = 100) {
+  const p = new URLSearchParams({ limit: String(limit) });
+  for (const j of state.jenis) p.append("jenis_faskes", j);
+  p.set("w_pop", state.bobot.pop);
+  p.set("w_faskes", state.bobot.faskes);
+  p.set("w_bahaya", state.bobot.bahaya);
+  p.set("w_detour", state.bobot.detour);
+  p.set("w_jembatan", state.bobot.jembatan);
+  if (state.aoi) p.set("aoi", state.aoi);
+  return p;
+}
+
+async function muatPrioritas() {
+  const ol = $("prio-list");
+  $("btn-csv").href = `/api/prioritas.csv?${paramPrioritas(200)}`;
+  if (Object.values(state.bobot).every((v) => v === 0)) {
+    ol.innerHTML = '<li class="empty"><p class="galat">Semua bobot nol. Naikkan minimal satu bobot.</p></li>';
+    return;
+  }
+  try {
+    const res = await api(`/api/prioritas?${paramPrioritas()}`);
+    state.prioritas = res.data || [];
+    $("prio-meta").textContent = `${nf.format(state.prioritas.length)} ruas teratas · graf ${res.meta?.versi_graf || "–"}`;
+    ol.innerHTML = state.prioritas
+      .map(
+        (r) => `<li class="prio-item${r.ruas_id === state.ruasAktif ? " sel" : ""}" data-id="${r.ruas_id}">
+          <span class="prio-rank">${r.peringkat}</span>
+          <span style="min-width:0"><div class="prio-nama">${esc(namaRuas(r))}</div>
+            <div class="prio-sub">${r.kecamatan ? `<span>Kec. ${esc(r.kecamatan)}</span>` : ""}<span>${fmt(r.penduduk_terisolasi)} jiwa</span><span>${fmt(r.fasilitas_terputus)} fasilitas</span>
+            ${r.is_graph_bridge ? '<span class="tag">tanpa alternatif</span>' : ""}${(r.zona || []).length ? '<span class="tag">zona</span>' : ""}</div></span>
+          <span class="prio-skor"><b>${r.skor.toFixed(3)}</b><div class="bar"><i style="width:${Math.round(r.skor * 100)}%"></i></div></span>
+        </li>`,
+      )
+      .join("");
+    ol.querySelectorAll(".prio-item").forEach((li) =>
+      li.addEventListener("click", () => {
+        const r = state.prioritas.find((x) => x.ruas_id === Number(li.dataset.id));
+        if (r?.centroid && state.map) state.map.flyTo({ center: r.centroid, zoom: Math.max(state.map.getZoom(), 13) });
+        simulasi(Number(li.dataset.id));
       }),
-    });
-    renderImpactAnalysis(data);
-  } catch (err) {
-    alert(`Gagal menjalankan simulasi: ${err.message}`);
+    );
+    const top = state.prioritas[0];
+    $("kpi-top").textContent = top ? namaRuas(top) : "–";
+    $("kpi-top-sub").textContent = top ? `skor ${top.skor.toFixed(3)} · ${fmt(top.penduduk_terisolasi)} jiwa` : "";
+    $("kpi-top").onclick = top ? () => ol.querySelector(".prio-item")?.click() : null;
+  } catch (e) {
+    $("prio-meta").textContent = "";
+    ol.innerHTML = e.status === 503
+      ? '<li class="kosong"><b>Analisis belum dihitung</b>Jalankan ETL, lalu <code>POST /api/admin/hitung-ulang</code>.</li>'
+      : `<li class="kosong"><b>Gagal memuat</b>${esc(e.message)}</li>`;
+    $("kpi-top").textContent = "–";
+    $("kpi-top-sub").textContent = "";
   }
 }
 
-async function runVolcanoRadiusSimulation() {
-  const select = document.getElementById("select-gunung-focus");
-  const kode = select.value || state.gunungList[0]?.kode_gunung;
-  if (!kode) return;
-  const volcano = state.gunungList.find((g) => g.kode_gunung === kode);
-  const radiusKm = volcano ? Number(volcano.radius_bahaya_km) : 7.0;
+/* ===================== simulasi ===================== */
+function pilihTab(tab) {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tab));
+  document.querySelectorAll(".tabpane").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+}
 
+function setOverlay(id, data) {
+  state.map?.getSource(id)?.setData(data || KOSONG);
+}
+
+function bersihkanSimulasi() {
+  state.ruasAktif = null;
+  for (const id of ["sim-putus", "sim-sisi", "sim-desa"]) setOverlay(id);
+  $("sim-body").classList.add("hidden");
+  $("sim-empty").classList.remove("hidden");
+  document.querySelectorAll(".prio-item.sel").forEach((x) => x.classList.remove("sel"));
+}
+
+let nomorSimulasi = 0;
+async function simulasi(ruasId, pindahTab = true) {
+  const nomor = ++nomorSimulasi;
+  state.ruasAktif = ruasId;
+  document.querySelectorAll(".prio-item").forEach((x) => x.classList.toggle("sel", Number(x.dataset.id) === ruasId));
+  if (pindahTab) pilihTab("simulasi");
+  sibuk("Menyimulasikan ruas putus…");
   try {
-    const targetMode = document.getElementById("target-mode").value;
-    const data = await fetchJson("/api/simulasi/radius-gunung", {
+    const res = await api("/api/simulasi", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kode_gunung: kode,
-        radius_km: radiusKm,
-        target_mode: targetMode,
-        simpan_log: true,
-      }),
+      body: JSON.stringify({ ruas_id: ruasId, jenis_faskes: [...state.jenis], sertakan_geometri: true }),
     });
-
-    state.selectedRuas.clear();
-    for (const r of data.ruas_terputus || []) {
-      state.selectedRuas.set(r.ruas_id, { ruas_id: r.ruas_id, nama: r.nama });
-    }
-    updateSelectedRuasUI();
-    renderImpactAnalysis(data);
-
-    if (volcano) {
-      state.map?.flyTo({ center: [volcano.lon, volcano.lat], zoom: 11.4 });
-    }
-  } catch (err) {
-    alert(`Simulasi radius bahaya gagal: ${err.message}`);
+    if (nomor !== nomorSimulasi) return;
+    const d = res.data;
+    const g = d.geometri || {};
+    setOverlay("sim-putus", g.ruas_putus ? { type: "FeatureCollection", features: [g.ruas_putus] } : KOSONG);
+    setOverlay("sim-sisi", g.ruas_sisi_terputus);
+    setOverlay("sim-desa", g.desa_terdampak);
+    renderSimulasi(d, res.meta || {});
+  } catch (e) {
+    if (nomor !== nomorSimulasi) return;
+    $("sim-empty").classList.add("hidden");
+    $("sim-body").classList.remove("hidden");
+    $("sim-body").innerHTML = `<p class="galat">Simulasi gagal: ${esc(e.message)}</p>`;
+  } finally {
+    if (nomor === nomorSimulasi) sibuk(null);
   }
 }
 
-async function showVillageEvacuationRoute(desaId) {
+function renderSimulasi(d, meta) {
+  const r = d.ruas || {};
+  const s = d.ringkasan || {};
+  const prio = state.prioritas.find((x) => x.ruas_id === r.ruas_id);
+  const tags = [
+    r.is_graph_bridge ? '<span class="badge lv4">Bridge graf — memutus jaringan</span>' : '<span class="badge info">Ada jalur alternatif</span>',
+    r.is_jembatan ? '<span class="badge indigo">Jembatan</span>' : "",
+    r.highway ? `<span class="badge">${esc(r.highway)}</span>` : "",
+  ].join("");
+  const komponen = prio
+    ? `<div class="blok"><h4>Komponen skor · ${prio.skor.toFixed(3)} (peringkat ${prio.peringkat})</h4><div class="komponen">${Object.entries(prio.komponen)
+        .map(([k, v]) => `<span>${esc(LABEL_BOBOT[k]?.split(" ")[0] || k)}</span><div class="bar"><i style="width:${Math.round(v * 100)}%"></i></div><span class="mono">${v.toFixed(2)}</span>`)
+        .join("")}</div></div>`
+    : "";
+  const akses = Object.entries(d.akses_per_jenis || {})
+    .map(
+      ([j, a]) => `<div class="baris"><span>${esc(LABEL_JENIS[j] || j)}</span><span class="kanan">${fmt(a.penduduk_tanpa_akses)} jiwa tanpa akses${
+        a.tambahan_waktu_rata2_s ? ` · +${fmtMenit(a.tambahan_waktu_rata2_s)}` : ""
+      }</span></div>`,
+    )
+    .join("");
+  const desa = (d.desa || [])
+    .slice(0, 40)
+    .map(
+      (x) => `<div class="baris klik" data-desa="${esc(x.kode_desa)}"><span>${esc(x.nama)}<small>${esc(x.kecamatan || "")}${
+        x.kehilangan_akses_ke?.length ? ` · kehilangan ${x.kehilangan_akses_ke.map((j) => LABEL_JENIS[j] || j).join(", ")}` : ""
+      }</small></span><span class="kanan">${
+        x.status === "waktu_bertambah"
+          ? `<span class="badge lv2">+${fmtMenit(Math.max(0, ...Object.values(x.tambahan_waktu_s || {})))}</span>`
+          : `<span class="badge ${x.status === "penuh" ? "lv4" : "lv3"}">${esc(x.status)}</span>`
+      } ${fmt(x.penduduk_terisolasi ?? x.penduduk_terdampak)}</span></div>`,
+    )
+    .join("");
+  const fas = [...(d.fasilitas_terputus || []), ...(d.fasilitas_kehilangan_pengguna || [])]
+    .slice(0, 30)
+    .map((f) => `<div class="baris"><span>${esc(f.nama || "(tanpa nama)")}<small>${esc(LABEL_JENIS[f.jenis] || f.jenis)}</small></span><span class="kanan">${f.penduduk_hilang ? `−${fmt(f.penduduk_hilang)} pengguna` : "terputus"}</span></div>`)
+    .join("");
+  $("sim-empty").classList.add("hidden");
+  const el = $("sim-body");
+  el.classList.remove("hidden");
+  el.innerHTML = `
+    <article class="karcis">
+      <span class="id">RUAS #${r.ruas_id} · ${fmt(r.panjang_m)} m</span>
+      <h3>${esc(namaRuas(r))}</h3>
+      <div class="karcis-tags">${tags}</div>
+      <div class="grid-angka">
+        <div><b>${fmt(s.penduduk_terisolasi)}</b><span>jiwa terisolasi</span></div>
+        <div><b>${fmt(s.desa_terisolasi_penuh)} / ${fmt(s.desa_terisolasi_sebagian)}</b><span>desa penuh / sebagian</span></div>
+        <div><b>${fmt(s.fasilitas_terputus)}</b><span>fasilitas terputus</span></div>
+        <div><b>${fmt(s.tambahan_orang_jam, 1)}</b><span>tambahan orang·jam</span></div>
+      </div>
+      <p class="hint">${esc(d.metode || meta.metode || "")}${meta.durasi_ms ? ` · ${fmt(meta.durasi_ms)} ms` : ""}</p>
+      <div style="display:flex;gap:8px;margin-top:10px"><button type="button" class="btn-ghost" id="btn-sim-hapus">Hapus simulasi</button></div>
+    </article>
+    ${komponen}
+    ${akses ? `<div class="blok"><h4>Akses per jenis fasilitas</h4>${akses}</div>` : ""}
+    ${desa ? `<div class="blok"><h4>Desa terdampak (${fmt((d.desa || []).length)})</h4>${desa}</div>` : ""}
+    ${fas ? `<div class="blok"><h4>Fasilitas terdampak</h4>${fas}</div>` : ""}
+    ${s.penduduk_sisi_lain_kehilangan_akses ? `<p class="disclaimer">Sisi lain jaringan juga kehilangan akses fasilitas yang hanya ada di sisi terputus: ${fmt(s.penduduk_sisi_lain_kehilangan_akses)} jiwa.</p>` : ""}
+  `;
+  $("btn-sim-hapus").addEventListener("click", bersihkanSimulasi);
+  el.querySelectorAll("[data-desa]").forEach((b) => b.addEventListener("click", () => muatDesa(b.dataset.desa)));
+}
+
+/* ===================== desa ===================== */
+async function muatDesa(kode) {
+  pilihTab("desa");
+  state.desaAktif = kode;
+  const el = $("desa-body");
+  el.innerHTML = '<p class="muted">Memuat profil desa…</p>';
   try {
-    const blocked = Array.from(state.selectedRuas.keys()).join(",");
-    const url = blocked
-      ? `/api/desa/${encodeURIComponent(desaId)}/rute-evakuasi?blokir_ruas=${blocked}`
-      : `/api/desa/${encodeURIComponent(desaId)}/rute-evakuasi`;
-    const data = await fetchJson(url);
+    const { data: d } = await api(`/api/desa/${encodeURIComponent(kode)}`);
+    if (state.desaAktif !== kode) return;
+    setOverlay("pilih-desa", d.geometri ? { type: "FeatureCollection", features: [{ type: "Feature", geometry: d.geometri, properties: {} }] } : KOSONG);
+    const akses = (d.akses_dasar || [])
+      .map(
+        (a) => `<div class="baris"><span>${esc(LABEL_JENIS[a.jenis] || a.jenis)}<small>ambang ${fmtMenit(a.ambang_s)}</small></span><span class="kanan">${fmtMenit(a.waktu_rata2_s)} · ${
+          a.porsi_dalam_ambang === null ? "–" : fmt(a.porsi_dalam_ambang * 100) + "%"
+        } dalam ambang</span></div>`,
+      )
+      .join("");
+    const ruas = (d.ruas_kritis || [])
+      .map(
+        (r) => `<div class="baris klik" data-ruas="${r.ruas_id}"><span>${esc(namaRuas(r))}<small>peringkat ${r.peringkat ?? "–"} · skor ${r.skor ?? "–"}</small></span><span class="kanan">${fmt(
+          r.penduduk_desa_terisolasi,
+        )} jiwa · ${fmt((r.porsi || 0) * 100)}%</span></div>`,
+      )
+      .join("");
+    const fas = (d.fasilitas_di_desa || []).map((f) => `<div class="baris"><span>${esc(f.nama || "(tanpa nama)")}</span><span class="kanan">${esc(LABEL_JENIS[f.jenis] || f.jenis)}</span></div>`).join("");
+    el.innerHTML = `
+      <article class="karcis">
+        <span class="id">DESA ${esc(d.kode_desa)} · ${esc(d.kode_aoi || "")}</span>
+        <h3>${esc(d.nama)}</h3>
+        <p class="muted">${esc([d.kecamatan, d.kabupaten, d.provinsi].filter(Boolean).join(", "))}</p>
+        <div class="grid-angka">
+          <div><b>${fmt(d.penduduk)}</b><span>penduduk (${esc(d.sumber_penduduk || "WorldPop")} ${esc(d.tahun_penduduk || "")})</span></div>
+          <div><b>${fmt(d.luas_km2, 2)}</b><span>km²</span></div>
+          <div><b>${fmt(d.penduduk_tanpa_akses_jalan)}</b><span>jiwa tanpa akses jalan</span></div>
+          <div><b>${fmt((d.ruas_kritis || []).length)}</b><span>ruas kritis</span></div>
+        </div>
+      </article>
+      ${akses ? `<div class="blok"><h4>Akses dasar (jaringan utuh)</h4>${akses}</div>` : ""}
+      ${ruas ? `<div class="blok"><h4>Ruas yang bila putus mengisolasi desa ini</h4>${ruas}</div>` : '<div class="blok"><h4>Ruas kritis</h4><p class="muted">Tidak ada ruas tunggal yang mengisolasi desa ini.</p></div>'}
+      ${fas ? `<div class="blok"><h4>Fasilitas di desa</h4>${fas}</div>` : ""}
+    `;
+    el.querySelectorAll("[data-ruas]").forEach((b) => b.addEventListener("click", () => simulasi(Number(b.dataset.ruas))));
+  } catch (e) {
+    el.innerHTML = `<p class="galat">${esc(e.message)}</p>`;
+  }
+}
 
-    const src = state.map?.getSource("rute_evakuasi");
-    if (!src) return;
-    if (data.terisolasi || !data.rute) {
-      src.setData({ type: "FeatureCollection", features: [] });
-      alert(`Desa ${data.nama} saat ini TERISOLASI dari titik evakuasi!`);
+let timerCari = null;
+function aturCariDesa() {
+  const input = $("desa-search");
+  const ul = $("desa-results");
+  input.addEventListener("input", () => {
+    clearTimeout(timerCari);
+    const q = input.value.trim();
+    if (q.length < 2) {
+      ul.innerHTML = "";
       return;
     }
-
-    src.setData({
-      type: "FeatureCollection",
-      features: [
-        {
-          type: "Feature",
-          geometry: data.rute.geojson,
-          properties: { desa_id: desaId, jarak_m: data.rute.jarak_m },
-        },
-      ],
-    });
-  } catch (err) {
-    alert(`Gagal memuat rute evakuasi: ${err.message}`);
-  }
-}
-
-function renderRightTable() {
-  const body = document.getElementById("right-table-body");
-  const colTitle = document.getElementById("right-col-title");
-  const simByDesa = new Map();
-  for (const d of state.lastSimulation?.detail_desa || []) {
-    simByDesa.set(d.desa_id, d);
-  }
-
-  if (state.rightTab === "desa") {
-    colTitle.textContent = "Desa / Permukiman";
-    let items = [...getScopedDesa()];
-    if (state.desaRiskFilter === "kritis") {
-      items = items.filter((d) => Number(d.skor_risiko) >= 75 || simByDesa.get(d.desa_id)?.status === "terisolasi");
-    } else if (state.desaRiskFilter === "tinggi") {
-      items = items.filter((d) => Number(d.skor_risiko) >= 50);
-    }
-
-    if (items.length === 0) {
-      body.innerHTML = '<div class="gis-empty">Tidak ada desa sesuai filter.</div>';
-      return;
-    }
-
-    body.innerHTML = items
-      .map((d) => {
-        const sim = simByDesa.get(d.desa_id);
-        let statusLabel = "Aman";
-        let statusCls = "st-ok";
-        if (sim?.status === "terisolasi") {
-          statusLabel = "Terisolasi";
-          statusCls = "st-danger";
-        } else if (sim?.status === "detour") {
-          statusLabel = "Detour";
-          statusCls = "st-warn";
-        } else if (Number(d.skor_risiko) >= 75) {
-          statusLabel = "Kritis";
-          statusCls = "st-danger";
-        } else if (Number(d.skor_risiko) >= 50) {
-          statusLabel = "Tinggi";
-          statusCls = "st-warn";
-        }
-
-        return `
-          <div class="gis-row" data-type="desa" data-id="${d.desa_id}" data-lon="${d.lon}" data-lat="${d.lat}">
-            <div class="gis-row-main">
-              <div class="gis-row-title"><span class="row-badge-icon">D</span>${d.nama}</div>
-              <div class="gis-row-sub">${d.kabupaten || d.kecamatan || "-"} &bull; ${fmtNum(d.populasi)} jiwa</div>
-            </div>
-            <div class="gis-row-status ${statusCls}">${statusLabel}</div>
-          </div>
-        `;
-      })
-      .join("");
-  } else if (state.rightTab === "ruas") {
-    colTitle.textContent = "Ruas Jalan";
-    body.innerHTML = getScopedRuas()
-      .map((r) => {
-        const isSelected = state.selectedRuas.has(Number(r.ruas_id));
-        let statusLabel = r.kelas_kerentanan;
-        let statusCls = "st-ok";
-        if (isSelected) {
-          statusLabel = "Terputus";
-          statusCls = "st-danger";
-        } else if (r.kelas_kerentanan === "kritis") {
-          statusCls = "st-danger";
-        } else if (r.kelas_kerentanan === "tinggi" || r.kelas_kerentanan === "sedang") {
-          statusCls = "st-warn";
-        }
-
-        return `
-          <div class="gis-row" data-type="ruas" data-id="${r.ruas_id}" data-nama="${r.nama}" data-lon="${r.mid_lon}" data-lat="${r.mid_lat}">
-            <div class="gis-row-main">
-              <div class="gis-row-title"><span class="row-badge-icon road">R</span>${r.nama}</div>
-              <div class="gis-row-sub">Skor ${r.skor_kerentanan} &bull; ${fmtMeters(r.panjang_m)}</div>
-            </div>
-            <div class="gis-row-status ${statusCls}">${statusLabel}</div>
-          </div>
-        `;
-      })
-      .join("");
-  } else {
-    colTitle.textContent = "Gunung Api MAGMA";
-    body.innerHTML = state.gunungList
-      .map((g) => {
-        const cls = g.level_aktivitas >= 3 ? "st-danger" : g.level_aktivitas === 2 ? "st-warn" : "st-ok";
-        return `
-          <div class="gis-row" data-type="gunung" data-id="${g.kode_gunung}" data-lon="${g.lon}" data-lat="${g.lat}">
-            <div class="gis-row-main">
-              <div class="gis-row-title"><span class="row-badge-icon volc">G</span>${g.nama}</div>
-              <div class="gis-row-sub">Radius ${g.radius_bahaya_km} km &bull; ${fmtNum(g.elevasi_mdpl)} mdpl</div>
-            </div>
-            <div class="gis-row-status ${cls}">Lvl ${g.level_aktivitas}</div>
-          </div>
-        `;
-      })
-      .join("");
-  }
-
-  body.querySelectorAll(".gis-row").forEach((row) => {
-    row.addEventListener("click", () => {
-      const lon = Number(row.dataset.lon);
-      const lat = Number(row.dataset.lat);
-      if (!Number.isNaN(lon) && !Number.isNaN(lat)) {
-        state.map?.flyTo({ center: [lon, lat], zoom: row.dataset.type === "gunung" ? 11.2 : 13.0 });
+    timerCari = setTimeout(async () => {
+      try {
+        const { data } = await api(`/api/desa?q=${encodeURIComponent(q)}&limit=15`);
+        ul.innerHTML = data.length
+          ? data.map((d) => `<li data-kode="${esc(d.kode_desa)}" data-lon="${d.titik_pusat?.[0] ?? ""}" data-lat="${d.titik_pusat?.[1] ?? ""}">${esc(d.nama)} <span>${esc(d.kecamatan || "")}, ${esc(d.kabupaten || "")} · ${fmt(d.penduduk)} jiwa</span></li>`).join("")
+          : '<li class="muted">Tidak ditemukan.</li>';
+        ul.querySelectorAll("li[data-kode]").forEach((li) =>
+          li.addEventListener("click", () => {
+            ul.innerHTML = "";
+            input.value = li.firstChild.textContent.trim();
+            if (li.dataset.lon && state.map) state.map.flyTo({ center: [Number(li.dataset.lon), Number(li.dataset.lat)], zoom: 13 });
+            muatDesa(li.dataset.kode);
+          }),
+        );
+      } catch (e) {
+        ul.innerHTML = `<li class="galat">${esc(e.message)}</li>`;
       }
-      if (row.dataset.type === "ruas") {
-        toggleRuasSelection(Number(row.dataset.id), row.dataset.nama);
-        renderRightTable();
-      } else if (row.dataset.type === "desa") {
-        showVillageEvacuationRoute(row.dataset.id);
-      } else if (row.dataset.type === "gunung") {
-        setRegion(row.dataset.id, true);
-      }
-    });
+    }, 250);
   });
 }
 
-function updateMagmaPanel(kodeGunung) {
-  const g = state.gunungList.find((item) => item.kode_gunung === kodeGunung) || state.gunungList[0];
-  if (!g) return;
+/* ===================== interaksi peta ===================== */
+function aturInteraksi(map) {
+  const bisaKlik = ["ruas-line", "fasilitas-circle", "gunung-circle", "desa-fill"];
+  const popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: 8 });
 
-  document.getElementById("magma-level-pill").textContent = `Level ${g.level_aktivitas}`;
-  document.getElementById("magma-summary-text").textContent =
-    g.rekomendasi || g.laporan_terakhir || `${g.nama} (${g.status_aktivitas}) - radius ${g.radius_bahaya_km} km.`;
-  const btn = document.getElementById("btn-sim-volcano");
-  btn.disabled = false;
-  btn.textContent = `Simulasi Radius ${g.radius_bahaya_km} km (${g.kode_gunung})`;
-}
-
-function applyLayerVisibility(groupKey, visible) {
-  state.layerVisibility[groupKey] = visible;
-  const vis = visible ? "visible" : "none";
-  for (const lid of LAYER_GROUPS[groupKey] || []) {
-    if (state.map?.getLayer(lid)) {
-      state.map.setLayoutProperty(lid, "visibility", vis);
-    }
-  }
-}
-
-async function loadInitialData() {
-  try {
-    const [health, meta, gunungData, prioRuas, prioDesa, ruasGeo] = await Promise.all([
-      fetchJson("/api/health"),
-      fetchJson("/api/meta"),
-      fetchJson("/api/gunung-api"),
-      fetchJson("/api/prioritas/ruas?limit=100"),
-      fetchJson("/api/prioritas/desa?limit=100"),
-      fetchJson("/api/layers/ruas_jalan.geojson"),
-    ]);
-
-    state.meta = meta;
-    state.gunungList = gunungData.items || [];
-    state.ruasList = prioRuas.items || [];
-    state.desaList = prioDesa.items || [];
-
-    state.ruasGeoJsonIndex.clear();
-    for (const feat of ruasGeo.features || []) {
-      const rid = Number(feat.properties?.ruas_id ?? feat.id);
-      if (!Number.isNaN(rid)) state.ruasGeoJsonIndex.set(rid, feat);
-    }
-
-    const healthPill = document.getElementById("health-dot-pill");
-    const healthText = document.getElementById("health-text");
-    if (health.status === "ok") {
-      healthPill.classList.add("online");
-      healthText.textContent = "Live PostGIS";
-    } else {
-      healthPill.classList.add("error");
-      healthText.textContent = "Degraded";
-    }
-
-    if (meta.aoi) {
-      document.getElementById("aoi-name").textContent = meta.aoi.nama;
-    }
-
-    document.getElementById("left-desa-count").textContent = `${state.desaList.length} desa`;
-    document.getElementById("left-ruas-count").textContent = `${state.ruasList.length} ruas`;
-
-    // Dropdown gunung api
-    const selGunung = document.getElementById("select-gunung-focus");
-    selGunung.innerHTML = state.gunungList
-      .map((g) => `<option value="${g.kode_gunung}">${g.nama} — ${g.kabupaten || g.provinsi} (${g.status_aktivitas})</option>`)
-      .join("");
-
-    setRegion("MER", false);
-  } catch (err) {
-    console.error("Gagal memuat data awal SIMPUL:", err);
-    document.getElementById("health-dot-pill").classList.add("error");
-    document.getElementById("health-text").textContent = "Offline";
-  }
-}
-
-function setupMapInteractions(map) {
-  for (const lid of ["ruas-line", "fasilitas-circle", "gunung-circle", "desa-fill"]) {
-    map.on("mouseenter", lid, () => {
-      map.getCanvas().style.cursor = "pointer";
-    });
-    map.on("mouseleave", lid, () => {
-      map.getCanvas().style.cursor = "";
-    });
-  }
-
-  map.on("click", "ruas-line", (e) => {
-    const feat = e.features?.[0];
-    if (!feat) return;
-    const p = feat.properties;
-
-    if (state.pickMode) {
-      toggleRuasSelection(p.ruas_id, p.nama);
-      renderRightTable();
-      return;
-    }
-
-    const popup = new maplibregl.Popup()
-      .setLngLat(e.lngLat)
-      .setHTML(
-        `
-        <div class="popup-title">${p.nama}</div>
-        <div class="popup-grid">
-          <span class="popup-label">ID Ruas</span><span>#${p.ruas_id}</span>
-          <span class="popup-label">Kelas</span><span>${p.kelas_jalan}</span>
-          <span class="popup-label">Kerentanan</span><span><strong>${p.skor_kerentanan}</strong> (${p.kelas_kerentanan})</span>
-          <span class="popup-label">Jiwa Terisolasi</span><span>${fmtNum(Number(p.jiwa_terisolasi))} jiwa</span>
-        </div>
-        <button id="popup-add-sim" class="popup-btn">Pilih untuk Simulasi Putus</button>
-      `
-      )
-      .addTo(map);
-    popup.getElement().querySelector("#popup-add-sim")?.addEventListener("click", () => {
-      toggleRuasSelection(p.ruas_id, p.nama);
-      renderRightTable();
-      popup.remove();
-    });
+  map.on("mousemove", (e) => {
+    const f = map.queryRenderedFeatures(e.point, { layers: bisaKlik.filter((l) => map.getLayer(l)) })[0];
+    map.getCanvas().style.cursor = f && f.layer.id !== "desa-fill" ? "pointer" : "";
+    if (!f || f.layer.id === "desa-fill") return popup.remove();
+    const p = f.properties;
+    let html = "";
+    if (f.layer.id === "ruas-line") html = `<b>${esc(p.nama || p.highway)}</b><br><span class="muted">skor ${Number(p.skor).toFixed(3)}${p.peringkat ? ` · #${p.peringkat}` : ""}</span>`;
+    else if (f.layer.id === "fasilitas-circle") html = `<b>${esc(p.nama || "(tanpa nama)")}</b><br><span class="muted">${esc(LABEL_JENIS[p.jenis] || p.jenis)}</span>`;
+    else html = `<b>${esc(p.nama)}</b><br><span class="muted">${esc(p.status_mentah)}</span>`;
+    popup.setLngLat(e.lngLat).setHTML(html).addTo(map);
   });
+  map.on("mouseout", () => popup.remove());
 
-  map.on("click", "gunung-circle", (e) => {
-    const feat = e.features?.[0];
-    if (!feat) return;
-    const p = feat.properties;
-    const popup = new maplibregl.Popup()
-      .setLngLat(e.lngLat)
-      .setHTML(
-        `
-        <div class="popup-title">${p.nama} (${p.kode_gunung})</div>
-        <div class="popup-grid">
-          <span class="popup-label">Status</span><span><strong>${p.status_aktivitas}</strong></span>
-          <span class="popup-label">Elevasi</span><span>${fmtNum(Number(p.elevasi_mdpl))} mdpl</span>
-          <span class="popup-label">Radius Bahaya</span><span>${p.radius_bahaya_km} km</span>
-        </div>
-        <button id="popup-sim-volc" class="popup-btn">Simulasi Radius ${p.radius_bahaya_km} km</button>
-      `
-      )
-      .addTo(map);
-    popup.getElement().querySelector("#popup-sim-volc")?.addEventListener("click", () => {
-      document.getElementById("select-gunung-focus").value = p.kode_gunung;
-      updateMagmaPanel(p.kode_gunung);
-      runVolcanoRadiusSimulation();
-      popup.remove();
-    });
-  });
-
-  map.on("click", "fasilitas-circle", (e) => {
-    const feat = e.features?.[0];
-    if (!feat) return;
-    const p = feat.properties;
-    new maplibregl.Popup()
-      .setLngLat(e.lngLat)
-      .setHTML(
-        `
-        <div class="popup-title">${p.nama}</div>
-        <div class="popup-grid">
-          <span class="popup-label">Kategori</span><span>${p.kategori} (${p.subkategori || "-"})</span>
-          <span class="popup-label">Kapasitas</span><span>${fmtNum(Number(p.kapasitas || 0))} orang</span>
-        </div>
-      `
-      )
-      .addTo(map);
-  });
-
-  map.on("click", "desa-fill", (e) => {
-    const topHits = map.queryRenderedFeatures(e.point, {
-      layers: ["ruas-line", "fasilitas-circle", "gunung-circle"],
-    });
-    if (topHits.length > 0) return;
-
-    const feat = e.features?.[0];
-    if (!feat) return;
-    const p = feat.properties;
-    const popup = new maplibregl.Popup()
-      .setLngLat(e.lngLat)
-      .setHTML(
-        `
-        <div class="popup-title">Desa ${p.nama}</div>
-        <div class="popup-grid">
-          <span class="popup-label">Kecamatan</span><span>${p.kecamatan || "-"}</span>
-          <span class="popup-label">Populasi</span><span>${fmtNum(Number(p.populasi))} jiwa</span>
-          <span class="popup-label">Skor Risiko</span><span><strong>${p.skor_risiko}</strong></span>
-        </div>
-        <button id="popup-evac-route" class="popup-btn">Tampilkan Rute Evakuasi</button>
-      `
-      )
-      .addTo(map);
-    popup.getElement().querySelector("#popup-evac-route")?.addEventListener("click", () => {
-      showVillageEvacuationRoute(p.desa_id);
-      popup.remove();
-    });
+  map.on("click", async (e) => {
+    const kotak = [[e.point.x - 5, e.point.y - 5], [e.point.x + 5, e.point.y + 5]];
+    const ruas = map.queryRenderedFeatures(kotak, { layers: ["ruas-line"] })[0];
+    if (ruas) return simulasi(Number(ruas.id ?? ruas.properties.ruas_id));
+    const desa = map.queryRenderedFeatures(e.point, { layers: ["desa-fill"] })[0];
+    if (desa) return muatDesa(desa.properties.kode_desa);
   });
 }
 
-function setupControls() {
-  // Right panel tabs
-  document.querySelectorAll(".r-tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.rightTab = btn.dataset.rtab;
-      document.querySelectorAll(".r-tab").forEach((b) => b.classList.toggle("active", b === btn));
-      renderRightTable();
-    });
+/* ===================== awal ===================== */
+function aturKontrol() {
+  document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => pilihTab(t.dataset.tab)));
+  document.querySelectorAll("[data-basemap]").forEach((b) => b.addEventListener("click", () => setBasemap(b.dataset.basemap)));
+  $("btn-bobot-reset").addEventListener("click", () => {
+    state.bobot = { ...(state.meta?.bobot_default || BOBOT_CADANGAN) };
+    renderBobot();
+    muatPrioritas();
   });
-
-  // Left village risk filter pills
-  document.querySelectorAll("#filter-desa-risk .gis-pill").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.desaRiskFilter = btn.dataset.risk;
-      document
-        .querySelectorAll("#filter-desa-risk .gis-pill")
-        .forEach((b) => b.classList.toggle("active", b === btn));
-      state.rightTab = "desa";
-      document.querySelectorAll(".r-tab").forEach((b) => b.classList.toggle("active", b.dataset.rtab === "desa"));
-      renderRightTable();
-    });
-  });
-
-  // Pick mode toggle (left button + map toolbar button)
-  const syncPickUI = () => {
-    document.getElementById("btn-pick-mode").classList.toggle("active", state.pickMode);
-    document.getElementById("tb-select").classList.toggle("active", state.pickMode);
-  };
-  document.getElementById("btn-pick-mode").addEventListener("click", () => {
-    state.pickMode = !state.pickMode;
-    syncPickUI();
-  });
-  document.getElementById("tb-select").addEventListener("click", () => {
-    state.pickMode = !state.pickMode;
-    syncPickUI();
-  });
-
-  // Region switcher pills (Semua Indonesia / Merapi / Semeru / Sinabung / Kelud / Agung)
-  document.querySelectorAll("[data-region]").forEach((btn) => {
-    btn.addEventListener("click", () => setRegion(btn.dataset.region, true));
-  });
-
-  // Select all critical bridges in active region quickly
-  document.getElementById("btn-select-bridges").addEventListener("click", () => {
-    for (const r of getScopedRuas()) {
-      if (r.is_jembatan_kritis) {
-        state.selectedRuas.set(Number(r.ruas_id), { ruas_id: Number(r.ruas_id), nama: r.nama });
-      }
-    }
-    updateSelectedRuasUI();
-    renderRightTable();
-  });
-
-  // Quick dropdown to add a road to simulation
-  document.getElementById("quick-road-select").addEventListener("change", (e) => {
-    const rid = Number(e.target.value);
-    if (!rid) return;
-    const found = state.ruasList.find((r) => Number(r.ruas_id) === rid);
-    state.selectedRuas.set(rid, { ruas_id: rid, nama: found?.nama || `Ruas #${rid}` });
-    e.target.value = "";
-    updateSelectedRuasUI();
-    renderRightTable();
-  });
-
-  // Volcano selector & simulation triggers
-  document.getElementById("select-gunung-focus").addEventListener("change", (e) => {
-    setRegion(e.target.value, true);
-  });
-  document.getElementById("btn-sim-volcano").addEventListener("click", runVolcanoRadiusSimulation);
-  document.getElementById("tb-volcano").addEventListener("click", runVolcanoRadiusSimulation);
-
-  // Evacuation route toolbar button (top-risk village in active region)
-  document.getElementById("tb-route").addEventListener("click", () => {
-    const topDesa = getScopedDesa()[0];
-    if (topDesa) {
-      state.map?.flyTo({ center: [topDesa.lon, topDesa.lat], zoom: 12.2 });
-      showVillageEvacuationRoute(topDesa.desa_id);
-    }
-  });
-
-  // Reset & Run buttons
-  document.getElementById("btn-run-sim").addEventListener("click", runSimulation);
-  document.getElementById("btn-reset-sim").addEventListener("click", resetSimulation);
-  document.getElementById("tb-reset").addEventListener("click", resetSimulation);
-
-  // Fit AOI (active region)
-  document.getElementById("btn-fit-aoi").addEventListener("click", () => {
-    const v = REGION_VIEWS[state.activeRegion] || REGION_VIEWS.ALL;
-    state.map?.flyTo({ center: v.center, zoom: v.zoom });
-  });
-
-  // Bottom color-coded layer pills (Hazard zone / Road network / Settlements)
-  document.querySelectorAll("[data-layer-pill]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const key = btn.dataset.layerPill;
-      const nextVis = !state.layerVisibility[key];
-      btn.classList.toggle("active", nextVis);
-      applyLayerVisibility(key, nextVis);
-    });
-  });
-
-  // Facilities checkbox
-  document.getElementById("chk-fasilitas").addEventListener("change", (e) => {
-    applyLayerVisibility("fasilitas", e.target.checked);
-  });
-
-  // Basemap switcher buttons (Satelit / Dark / OSM)
-  document.querySelectorAll("[data-basemap]").forEach((btn) => {
-    btn.addEventListener("click", () => setBasemap(btn.dataset.basemap));
-  });
+  aturCariDesa();
 }
 
 async function init() {
-  setupControls();
+  aturKontrol();
+  renderLapisan();
+  maplibregl.addProtocol("pmtiles", new pmtiles.Protocol().tile);
 
-  const protocol = new pmtiles.Protocol();
-  maplibregl.addProtocol("pmtiles", protocol.tile);
+  const [, meta] = await Promise.allSettled([cekPmtiles(), api("/api/meta")]);
+  if (meta.status === "fulfilled") {
+    state.meta = meta.value.data;
+    state.versiTile = state.meta.versi_analisis || "0";
+    state.bobot = { ...(state.meta.bobot_default || BOBOT_CADANGAN) };
+    state.jenis = new Set(state.meta.jenis_faskes_default || ["rumah_sakit", "puskesmas", "titik_kumpul"]);
+    state.aoi = state.meta.aoi?.[0]?.kode ?? null;
+  } else {
+    state.jenis = new Set(["rumah_sakit", "puskesmas", "titik_kumpul"]);
+  }
+  renderAoi();
+  renderKpi();
+  renderJenis();
+  renderBobot();
+  renderSumber();
 
-  await checkLocalPmtiles();
-  await loadInitialData();
-
-  const aoi = state.meta?.aoi;
-  const center = aoi ? [aoi.center_lon, aoi.center_lat] : [110.435, -7.635];
-  const zoom = aoi ? aoi.default_zoom : 11.4;
-
+  const aoi0 = state.meta?.aoi?.find((a) => a.kode === state.aoi);
   const map = new maplibregl.Map({
     container: "map",
-    style: buildMapStyle(window.location.origin),
-    center,
-    zoom,
-    attributionControl: true,
+    style: gayaPeta(),
+    ...(aoi0 ? { bounds: [[aoi0.bbox[0], aoi0.bbox[1]], [aoi0.bbox[2], aoi0.bbox[3]]], fitBoundsOptions: { padding: 30 } } : { center: [110.44, -7.6], zoom: 10.5 }),
+    attributionControl: { compact: true },
   });
-
-  map.addControl(new maplibregl.NavigationControl(), "bottom-left");
+  map.addControl(new maplibregl.NavigationControl({ visualizePitch: false }), "bottom-right");
   map.addControl(new maplibregl.ScaleControl({ maxWidth: 110, unit: "metric" }), "bottom-right");
-
-  map.on("load", () => {
-    setupMapInteractions(map);
-  });
-
+  map.on("styleimagemissing", () => {}); // ikon POI opsional pada sprite lokal
+  map.on("load", () => aturInteraksi(map));
   state.map = map;
+  window.simpulMap = map; // akses debugging dari konsol
+
+  muatHealth();
+  muatGunung();
+  muatPrioritas();
+  setInterval(muatHealth, 60_000);
+  setInterval(muatGunung, 5 * 60_000);
 }
 
 init();

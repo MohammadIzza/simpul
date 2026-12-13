@@ -12,6 +12,7 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+REFERNSI-DESIGN/
 
 # Data geospasial berukuran besar (tidak di-commit ke Git)
 data/
@@ -35,3 +36,6 @@ web/basemap/*.pmtiles
 .idea/
 .DS_Store
 Thumbs.db
+
+# Kredensial dari panitia (JANGAN di-commit)
+api-magma.md

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -58,71 +59,74 @@ async def check_db_health() -> dict[str, Any]:
     return dict(row) if row else {}
 
 
-async def cache_get(cache_key: str) -> dict[str, Any] | None:
-    """Membaca payload cache aktif dari tabel `simpul.cache_api` (pengganti Redis)."""
-    pool = get_pool()
-    async with pool.connection() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                """
-                SELECT payload, etag, expires_at, diperbarui_pada
-                FROM simpul.cache_api
-                WHERE cache_key = %s
-                  AND expires_at > NOW();
-                """,
-                (cache_key,),
-            )
-            row = await cur.fetchone()
-    return dict(row) if row else None
+def kunci_cache(endpoint: str, params: dict[str, Any] | None = None) -> str:
+    """sha256(endpoint + params terurut)."""
+    body = endpoint + "|" + orjson.dumps(params or {}, option=orjson.OPT_SORT_KEYS).decode()
+    return hashlib.sha256(body.encode()).hexdigest()
 
 
-async def cache_set(
-    cache_key: str,
-    payload: Any,
-    ttl_seconds: int,
-    etag: str | None = None,
+async def cache_ambil(endpoint: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Ambil cache yang masih boleh ditampilkan (belum melewati basi_maks), dengan flag `segar`."""
+    async with get_pool().connection() as conn, conn.cursor() as cur:
+        await cur.execute(
+            """
+            SELECT body, status_http, diambil_pada, segar_sampai, basi_maks,
+                   (segar_sampai > NOW()) AS segar
+            FROM simpul.cache_api
+            WHERE cache_key = %s AND basi_maks > NOW();
+            """,
+            (kunci_cache(endpoint, params),),
+        )
+        return await cur.fetchone()
+
+
+async def cache_simpan(
+    endpoint: str,
+    params: dict[str, Any] | None,
+    body: Any,
+    *,
+    status_http: int = 200,
+    segar_s: int,
+    basi_s: int,
 ) -> None:
-    """Menyimpan respons API pada `simpul.cache_api` menggunakan PostgreSQL JSONB."""
-    pool = get_pool()
-    expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(ttl_seconds, 1))
-    # Pastikan serialisasi tipe datetime/UUID bersih via orjson
-    normalized = orjson.loads(orjson.dumps(payload))
-    async with pool.connection() as conn:
+    sekarang = datetime.now(timezone.utc)
+    normalized = orjson.loads(orjson.dumps(body))
+    async with get_pool().connection() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                INSERT INTO simpul.cache_api (cache_key, payload, etag, expires_at, diperbarui_pada)
-                VALUES (%s, %s, %s, %s, NOW())
+                INSERT INTO simpul.cache_api
+                    (cache_key, endpoint, params, status_http, body, diambil_pada, segar_sampai, basi_maks)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (cache_key) DO UPDATE SET
-                    payload = EXCLUDED.payload,
-                    etag = EXCLUDED.etag,
-                    expires_at = EXCLUDED.expires_at,
-                    diperbarui_pada = NOW();
+                    status_http = EXCLUDED.status_http, body = EXCLUDED.body,
+                    diambil_pada = EXCLUDED.diambil_pada, segar_sampai = EXCLUDED.segar_sampai,
+                    basi_maks = EXCLUDED.basi_maks;
                 """,
-                (cache_key, Jsonb(normalized), etag, expires_at),
+                (
+                    kunci_cache(endpoint, params), endpoint, Jsonb(params or {}), status_http, Jsonb(normalized),
+                    sekarang, sekarang + timedelta(seconds=segar_s), sekarang + timedelta(seconds=basi_s),
+                ),
             )
         await conn.commit()
 
 
-async def cache_delete(prefix: str | None = None) -> int:
-    """Menghapus cache pada `simpul.cache_api` (seluruhnya atau berdasarkan awalan kunci)."""
-    pool = get_pool()
-    async with pool.connection() as conn:
+async def cache_hapus(endpoint: str | None = None) -> int:
+    async with get_pool().connection() as conn:
         async with conn.cursor() as cur:
-            if prefix:
-                await cur.execute("DELETE FROM simpul.cache_api WHERE cache_key LIKE %s;", (f"{prefix}%",))
+            if endpoint:
+                await cur.execute("DELETE FROM simpul.cache_api WHERE endpoint = %s;", (endpoint,))
             else:
                 await cur.execute("DELETE FROM simpul.cache_api;")
-            deleted = cur.rowcount or 0
+            n = cur.rowcount or 0
         await conn.commit()
-    return deleted
+    return n
 
 
 async def cache_purge_expired() -> int:
-    pool = get_pool()
-    async with pool.connection() as conn:
+    async with get_pool().connection() as conn:
         async with conn.cursor() as cur:
-            await cur.execute("DELETE FROM simpul.cache_api WHERE expires_at <= NOW();")
-            deleted = cur.rowcount or 0
+            await cur.execute("DELETE FROM simpul.cache_api WHERE basi_maks <= NOW();")
+            n = cur.rowcount or 0
         await conn.commit()
-    return deleted
+    return n

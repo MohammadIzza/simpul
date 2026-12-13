@@ -1,0 +1,14 @@
+[
+  {
+    "kode": "MER",
+    "nama": "Gunung Merapi — Sleman, Magelang, Klaten, Boyolali",
+    "kode_gunung": "MER",
+    "kabupaten": ["Sleman", "Magelang", "Klaten", "Boyolali"]
+  },
+  {
+    "kode": "SMR",
+    "nama": "Gunung Semeru — Lumajang",
+    "kode_gunung": "SMR",
+    "kabupaten": ["Lumajang"]
+  }
+]
