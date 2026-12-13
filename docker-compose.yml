@@ -7,6 +7,8 @@
 services:
   db:
     image: postgis/postgis:16-3.4
+    # /dev/shm bawaan Docker 64 MB tidak cukup untuk query paralel ST_AsMVT (galat DiskFull)
+    shm_size: 512mb
     container_name: simpul-db
     restart: unless-stopped
     environment:
@@ -41,14 +43,15 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-simpul}:${POSTGRES_PASSWORD:-simpul_dev_password}@db:5432/${POSTGRES_DB:-simpul}
       DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-2}
       DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
-      MAGMA_BASE_URL: ${MAGMA_BASE_URL:-https://magma.esdm.go.id}
-      MAGMA_API_USERNAME: ${MAGMA_API_USERNAME:-}
-      MAGMA_API_PASSWORD: ${MAGMA_API_PASSWORD:-}
-      MAGMA_SYNC_INTERVAL_MINUTES: ${MAGMA_SYNC_INTERVAL_MINUTES:-15}
-      MAGMA_CACHE_TTL_SECONDS: ${MAGMA_CACHE_TTL_SECONDS:-900}
+      MAGMA_BASE_URL: ${MAGMA_BASE_URL:-https://vsi.esdm.go.id/data}
+      MAGMA_APP_ID: ${MAGMA_APP_ID:-}
+      MAGMA_SECRET_KEY: ${MAGMA_SECRET_KEY:-}
+      MAGMA_MIN_INTERVAL_SECONDS: ${MAGMA_MIN_INTERVAL_SECONDS:-3}
+      MAGMA_SYNC_INTERVAL_MINUTES: ${MAGMA_SYNC_INTERVAL_MINUTES:-5}
+      MAGMA_CACHE_TTL_SECONDS: ${MAGMA_CACHE_TTL_SECONDS:-300}
       MAGMA_TIMEOUT_SECONDS: ${MAGMA_TIMEOUT_SECONDS:-15}
-      ADMIN_API_KEY: ${ADMIN_API_KEY:-simpul-admin-dev-key}
-      TILE_CACHE_MAX_AGE: ${TILE_CACHE_MAX_AGE:-300}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-simpul-admin-dev-token}
+      TILE_CACHE_MAX_AGE: ${TILE_CACHE_MAX_AGE:-3600}
       TZ: ${TZ:-Asia/Jakarta}
     depends_on:
       db:
@@ -80,6 +83,7 @@ services:
       - ./web/styles.css:/usr/share/nginx/html/styles.css:ro
       - ./web/main.js:/usr/share/nginx/html/main.js:ro
       - ./web/basemap:/usr/share/nginx/html/basemap:ro
+      - ./web/vendor:/usr/share/nginx/html/vendor:ro
     depends_on:
       api:
         condition: service_healthy
@@ -99,19 +103,18 @@ services:
     profiles:
       - etl
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-simpul}:${POSTGRES_PASSWORD:-simpul_dev_password}@db:5432/${POSTGRES_DB:-simpul}
       PG_DSN: postgresql://${POSTGRES_USER:-simpul}:${POSTGRES_PASSWORD:-simpul_dev_password}@db:5432/${POSTGRES_DB:-simpul}
       DATA_DIR: /data
-      AOI_BBOX: ${AOI_BBOX:-110.20,-7.82,110.60,-7.45}
-      AOI_NAME: ${AOI_NAME:-Kawasan Gunung Merapi - Sleman}
-      OSM_PBF_FILE: ${OSM_PBF_FILE:-/data/aoi.osm.pbf}
-      DESA_GEOJSON_FILE: ${DESA_GEOJSON_FILE:-/data/desa.geojson}
-      WORLDPOP_TIF_FILE: ${WORLDPOP_TIF_FILE:-/data/worldpop.tif}
-      FASILITAS_GEOJSON_FILE: ${FASILITAS_GEOJSON_FILE:-/data/fasilitas.geojson}
+      # Berkas sumber (unduh sekali, lihat README): OSM PBF Geofabrik, batas desa COD-AB HDX, WorldPop
+      OSM_PBF_FILE: ${OSM_PBF_FILE:-/data/raw/java.osm.pbf}
+      DESA_FILE: ${DESA_FILE:-/data/raw/idn_admin_boundaries.gdb}
+      WORLDPOP_FILE: ${WORLDPOP_FILE:-/data/raw/worldpop_idn_2026.tif}
+      AOI_CONFIG: ${AOI_CONFIG:-/etl/aoi.json}
+      API_URL: http://api:8000
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-simpul-admin-dev-token}
       TZ: ${TZ:-Asia/Jakarta}
     volumes:
       - ./data:/data
-      - ./web/basemap:/basemap
     depends_on:
       db:
         condition: service_healthy

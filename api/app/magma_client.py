@@ -1,28 +1,55 @@
 """
-Klien Integrasi MAGMA Indonesia (PVMBG / Badan Geologi Kementerian ESDM).
+Klien MAGMA Indonesia Open API v2 (PVMBG / Badan Geologi Kementerian ESDM).
 
-Fitur utama:
-- Penyimpanan token autentikasi pada tabel PostgreSQL `simpul.token_magma` (tanpa Redis).
-- Penyimpanan cache respons API pada tabel PostgreSQL `simpul.cache_api` (tanpa Redis).
-- Degradasi anggun (graceful fallback): bila jaringan ke MAGMA sedang tidak tersedia
-  atau kredensial kosong, sistem tetap melayani data terbaru dari `simpul.gunung_api`.
+Satu-satunya modul yang menyentuh MAGMA. Rujukan: dokumentasi Postman
+"MAGMA - OPEN API v2" (https://documenter.getpostman.com/view/8106830/2sBY4Mu1rW).
+
+Aturan panitia yang ditegakkan di sini:
+- Login & seluruh permintaan hanya dari backend; App ID/Secret Key dibaca dari env.
+- Login maksimal 1x per jam; token disimpan di `simpul.token_magma` dan dipakai ulang
+  sampai `expired_at` dari respons login.
+- Tidak ada dua panggilan keluar ke MAGMA berjarak < 3 detik (kunci global + jeda).
+- Hanya endpoint di allowlist `MAGMA_ENDPOINTS` yang boleh dipanggil.
+- Status gunung api disimpan & ditampilkan persis seperti dari MAGMA.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+import time
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from psycopg.types.json import Jsonb
 
-from app.db import cache_get, cache_set, get_pool
+from app.db import cache_ambil, cache_simpan, get_pool
 from app.settings import Settings
 
 logger = logging.getLogger("simpul.magma")
 
+# Allowlist: hanya path yang tertulis di dokumentasi resmi MAGMA Open API v2.
+MAGMA_ENDPOINTS: dict[str, tuple[str, str]] = {
+    # Authentication > Login (kredensial dikirim sebagai query parameter)
+    "login": ("POST", "/api/login/stakeholder"),
+    # Gunung Api > Daftar Gunung Api Aktif (array: ga_code, ga_nama_gapi, ga_status, since, ...)
+    "gunung_api_list": ("GET", "/api/v2/volcano/list"),
+    # Gunung Api > Tingkat Aktivitas Gunung Api (latest[].level/status/daftar_gunungapi)
+    "gunung_api_status": ("GET", "/api/v2/volcano/list/status"),
+    # Gunung Api > VAR daftar laporan (laporan_terakhir.rekomendasi, koordinat)
+    "gunung_api_var": ("GET", "/api/v2/volcano/var"),
+}
+
+
+MIN_INTERVAL_FLOOR_S = 3.0
+LOGIN_COOLDOWN = timedelta(hours=1)
+RETRY_DELAYS_S = (3.0, 9.0)
+
+# Label resmi tingkat aktivitas sesuai dokumentasi MAGMA (dipakai hanya bila
+# endpoint status tidak memberikan string label).
 LEVEL_LABELS = {
     1: "Level I (Normal)",
     2: "Level II (Waspada)",
@@ -30,23 +57,51 @@ LEVEL_LABELS = {
     4: "Level IV (Awas)",
 }
 
-DEFAULT_RADIUS_BY_LEVEL = {
-    1: 2.0,
-    2: 4.0,
-    3: 7.0,
-    4: 10.0,
-}
+DEFAULT_RADIUS_BY_LEVEL = {1: 2.0, 2: 4.0, 3: 7.0, 4: 10.0}
+
+TZ_BY_TYPE = {7: "Asia/Jakarta", 8: "Asia/Makassar", 9: "Asia/Jayapura"}
+
+
+class MagmaError(RuntimeError):
+    """Galat saat memanggil MAGMA."""
+
+
+class MagmaRateLimited(MagmaError):
+    def __init__(self, retry_after_s: float | None, message: str = "") -> None:
+        super().__init__(message or f"MAGMA 429, Retry-After={retry_after_s}")
+        self.retry_after_s = retry_after_s
+
+
+# --- Penjaga laju global (satu proses; uvicorn wajib --workers 1) ------------------
+_lock = asyncio.Lock()
+_last_call_monotonic: float = 0.0
+
+
+def min_interval_s(settings: Settings) -> float:
+    return max(MIN_INTERVAL_FLOOR_S, float(settings.magma_min_interval_seconds))
+
+
+async def _wait_rate_gate(interval_s: float) -> None:
+    """Dipanggil di dalam `_lock`: pastikan jarak antar panggilan keluar >= interval_s."""
+    global _last_call_monotonic
+    tunggu = interval_s - (time.monotonic() - _last_call_monotonic)
+    if tunggu > 0:
+        await asyncio.sleep(tunggu)
+    _last_call_monotonic = time.monotonic()
 
 
 def parse_level_aktivitas(raw_status: Any) -> tuple[int, str]:
+    """Parse level 1–4 dari angka/teks MAGMA. Hanya untuk skor & radius internal."""
     if isinstance(raw_status, int) and 1 <= raw_status <= 4:
         return raw_status, LEVEL_LABELS[raw_status]
     text = str(raw_status or "").strip().lower()
-    if "awas" in text or "iv" in text or text == "4":
+    if text.isdigit() and 1 <= int(text) <= 4:
+        return int(text), LEVEL_LABELS[int(text)]
+    if "awas" in text or re.search(r"\biv\b", text):
         return 4, LEVEL_LABELS[4]
-    if "siaga" in text or "iii" in text or text == "3":
+    if "siaga" in text or re.search(r"\biii\b", text):
         return 3, LEVEL_LABELS[3]
-    if "waspada" in text or "ii" in text or text == "2":
+    if "waspada" in text or re.search(r"\bii\b", text):
         return 2, LEVEL_LABELS[2]
     return 1, LEVEL_LABELS[1]
 
@@ -54,193 +109,333 @@ def parse_level_aktivitas(raw_status: Any) -> tuple[int, str]:
 def extract_radius_km(rekomendasi: str | None, level: int) -> float:
     if rekomendasi:
         matches = re.findall(r"(\d+(?:[.,]\d+)?)\s*km", rekomendasi.lower())
-        if matches:
-            values = [float(m.replace(",", ".")) for m in matches]
-            bounded = [v for v in values if 0.5 <= v <= 30.0]
-            if bounded:
-                return max(bounded)
+        values = [float(m.replace(",", ".")) for m in matches]
+        bounded = [v for v in values if 0.5 <= v <= 30.0]
+        if bounded:
+            return max(bounded)
     return DEFAULT_RADIUS_BY_LEVEL.get(level, 3.0)
 
 
-class MagmaClient:
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
-        self.base_url = settings.magma_base_url.rstrip("/")
+def parse_since(since: Any) -> datetime | None:
+    """`since` = {date: 'Y-m-d', timezone_type: 7|8|9, timezone: 'Asia/...'} → awal hari lokal."""
+    if not isinstance(since, dict) or not since.get("date"):
+        return None
+    try:
+        d = date.fromisoformat(str(since["date"])[:10])
+    except ValueError:
+        return None
+    tzname = since.get("timezone") or TZ_BY_TYPE.get(since.get("timezone_type"), "Asia/Jakarta")
+    try:
+        tz = ZoneInfo(str(tzname))
+    except Exception:
+        tz = ZoneInfo("Asia/Jakarta")
+    return datetime.combine(d, dtime(0, 0), tzinfo=tz)
 
-    async def _get_stored_token(self) -> str | None:
-        pool = get_pool()
-        async with pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    SELECT access_token
-                    FROM simpul.token_magma
-                    WHERE provider = 'magma'
-                      AND expires_at > NOW() + INTERVAL '2 minutes';
-                    """
-                )
-                row = await cur.fetchone()
-        return str(row["access_token"]) if row else None
 
-    async def _save_token(self, access_token: str, token_type: str = "Bearer", ttl_seconds: int = 3600) -> None:
-        pool = get_pool()
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=max(ttl_seconds, 60))
-        async with pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    INSERT INTO simpul.token_magma (provider, access_token, token_type, expires_at, diperbarui_pada)
-                    VALUES ('magma', %s, %s, %s, NOW())
-                    ON CONFLICT (provider) DO UPDATE SET
-                        access_token = EXCLUDED.access_token,
-                        token_type = EXCLUDED.token_type,
-                        expires_at = EXCLUDED.expires_at,
-                        diperbarui_pada = NOW();
-                    """,
-                    (access_token, token_type, expires_at),
-                )
-            await conn.commit()
+def parse_expired_at(raw: Any) -> datetime:
+    """Token berlaku sampai 00:00 UTC hari setelah `expired_at` (dokumentasi Login)."""
+    try:
+        d = datetime.strptime(str(raw)[:10], "%Y-%m-%d").date()
+        return datetime.combine(d + timedelta(days=1), dtime(0, 0), tzinfo=timezone.utc)
+    except Exception:
+        return datetime.now(timezone.utc) + timedelta(hours=23)
 
-    async def ensure_token(self, client: httpx.AsyncClient) -> str | None:
-        """Mengambil token dari PostgreSQL atau login ulang ke MAGMA API bila kredensial tersedia."""
-        existing = await self._get_stored_token()
-        if existing:
-            return existing
 
-        if not (self.settings.magma_api_username and self.settings.magma_api_password):
-            return None
+def build_status_labels(status_body: Any) -> dict[str, str]:
+    """Dari /volcano/list/status: peta nama gunung → string status persis MAGMA."""
+    labels: dict[str, str] = {}
+    latest = status_body.get("latest") if isinstance(status_body, dict) else None
+    for entry in latest or []:
+        label = entry.get("status")
+        for item in entry.get("daftar_gunungapi") or []:
+            name = item.get("name") if isinstance(item, dict) else item
+            if name and label:
+                labels[str(name)] = str(label)
+    return labels
 
-        login_url = f"{self.base_url}/api/login"
-        try:
-            resp = await client.post(
-                login_url,
-                json={
-                    "username": self.settings.magma_api_username,
-                    "password": self.settings.magma_api_password,
-                },
-                timeout=self.settings.magma_timeout_seconds,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            token = data.get("token") or data.get("access_token")
-            expires_in = int(data.get("expires_in", 3600))
-            if token:
-                await self._save_token(str(token), ttl_seconds=expires_in)
-                return str(token)
-        except Exception as exc:
-            logger.warning("Autentikasi ke MAGMA API gagal (%s); beralih ke mode publik/lokal.", exc)
+
+def parse_noticenumber(nomor: Any, tz: ZoneInfo) -> datetime | None:
+    """noticenumber VAR 'YYYYMMDDHHMM' (mis. 202612042400 = laporan 24 jam berakhir 24:00) → waktu lokal."""
+    teks = str(nomor or "")
+    if not re.fullmatch(r"\d{12}", teks):
+        return None
+    try:
+        d = date(int(teks[:4]), int(teks[4:6]), int(teks[6:8]))
+        jam, menit = int(teks[8:10]), int(teks[10:12])
+    except ValueError:
+        return None
+    return datetime.combine(d, dtime(0, 0), tzinfo=tz) + timedelta(hours=jam, minutes=menit)
+
+
+def build_var_index(var_body: Any) -> dict[str, dict[str, Any]]:
+    """Dari /volcano/var: peta ga_code → {rekomendasi, tanggal, noticenumber, deskripsi}."""
+    index: dict[str, dict[str, Any]] = {}
+    for item in var_body if isinstance(var_body, list) else []:
+        ga = item.get("gunung_api") or {}
+        lap = item.get("laporan_terakhir") or {}
+        code = str(ga.get("code") or "").strip().upper()
+        if code:
+            index[code] = {
+                "rekomendasi": lap.get("rekomendasi"),
+                "tanggal": lap.get("tanggal"),
+                "noticenumber": lap.get("noticenumber"),
+                "visual": (lap.get("visual") or {}).get("deskripsi"),
+            }
+    return index
+
+
+def normalize_record(
+    raw: dict[str, Any],
+    status_labels: dict[str, str],
+    var_index: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Ubah satu item /volcano/list ke baris `simpul.gunung_api_status`. Nama & status tidak diubah."""
+    kode = str(raw.get("ga_code") or "").strip().upper()
+    nama = str(raw.get("ga_nama_gapi") or "").strip()
+    lon, lat = raw.get("ga_lon_gapi"), raw.get("ga_lat_gapi")
+    if not kode or not nama:
         return None
 
-    async def fetch_volcanoes_upstream(self) -> list[dict[str, Any]]:
-        """Mengambil data daftar gunung api dari MAGMA Indonesia dengan cache PostgreSQL."""
-        cache_key = "magma:gunung_api:list"
-        cached = await cache_get(cache_key)
-        if cached and isinstance(cached.get("payload"), list):
-            return cached["payload"]
+    level, label_default = parse_level_aktivitas(raw.get("ga_status"))
+    status_mentah = status_labels.get(nama) or label_default
+    var = var_index.get(kode, {})
+    rekomendasi = var.get("rekomendasi")
+    rekomendasi = str(rekomendasi) if rekomendasi else None
+    berlaku_sejak = parse_since(raw.get("since"))
+    tz = berlaku_sejak.tzinfo if berlaku_sejak else ZoneInfo("Asia/Jakarta")
+    waktu = parse_noticenumber(var.get("noticenumber"), tz)  # type: ignore[arg-type]
+    if waktu is None and var.get("tanggal"):
+        try:
+            waktu = datetime.combine(date.fromisoformat(str(var["tanggal"])[:10]), dtime(0, 0), tzinfo=tz)
+        except ValueError:
+            waktu = None
+    waktu = waktu or berlaku_sejak
+    if waktu is None:
+        return None
+    elev = raw.get("ga_elev_gapi")
 
-        headers: dict[str, str] = {"Accept": "application/json", "User-Agent": "SIMPUL-WebGIS/1.0"}
-        async with httpx.AsyncClient(timeout=self.settings.magma_timeout_seconds, follow_redirects=True) as client:
-            token = await self.ensure_token(client)
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
+    return {
+        "kode_gunung": kode,
+        "nama": nama,
+        "status_mentah": status_mentah,
+        "level_angka": level if raw.get("ga_status") is not None else None,
+        "rekomendasi": rekomendasi,
+        "kabupaten": raw.get("ga_kab_gapi"),
+        "provinsi": raw.get("ga_prov_gapi"),
+        "elevasi_m": float(elev) if elev not in (None, "") else None,
+        "waktu_pembaruan_magma": waktu,
+        "berlaku_sejak": berlaku_sejak,
+        "lon": float(lon) if lon is not None else None,
+        "lat": float(lat) if lat is not None else None,
+        "payload": {"list": raw, "var": var or None},
+    }
 
-            # Coba endpoint JSON resmi MAGMA Indonesia (v1/home atau v1/gunung-api)
-            candidate_urls = [
-                f"{self.base_url}/api/v1/gunung-api",
-                f"{self.base_url}/v1/gunung-api/tingkat-aktivitas?format=json",
-            ]
-            for url in candidate_urls:
+
+class MagmaClient:
+    def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.settings = settings
+        self.base_url = settings.magma_base_url.rstrip("/")
+        self.interval_s = min_interval_s(settings)
+        self._transport = transport
+
+    # ------------------------------------------------------------------ HTTP
+    async def _call(
+        self,
+        nama: str,
+        *,
+        params: dict[str, Any] | None = None,
+        token: str | None = None,
+    ) -> httpx.Response:
+        """Satu-satunya jalur keluar ke MAGMA: allowlist + jeda >= 3 s + retry terbatas."""
+        if nama not in MAGMA_ENDPOINTS:
+            raise ValueError(f"endpoint {nama!r} tidak ada di allowlist MAGMA")
+        method, path = MAGMA_ENDPOINTS[nama]
+        headers = {"Accept": "application/json", "User-Agent": "SIMPUL-WebGIS/1.0"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        percobaan = 0
+        while True:
+            async with _lock:
+                await _wait_rate_gate(self.interval_s)
                 try:
-                    resp = await client.get(url, headers=headers)
-                    if resp.status_code == 200:
-                        body = resp.json()
-                        items = body.get("data", body) if isinstance(body, dict) else body
-                        if isinstance(items, list) and items:
-                            await cache_set(cache_key, items, ttl_seconds=self.settings.magma_cache_ttl_seconds)
-                            return items
-                except Exception as exc:
-                    logger.debug("Endpoint MAGMA %s tidak dapat diakses: %s", url, exc)
+                    async with httpx.AsyncClient(
+                        base_url=self.base_url,
+                        timeout=self.settings.magma_timeout_seconds,
+                        transport=self._transport,
+                    ) as client:
+                        resp = await client.request(method, path, params=params, headers=headers)
+                except httpx.TransportError as exc:
+                    resp, galat = None, exc
+                else:
+                    galat = None
 
-        return []
+            if resp is not None and resp.status_code == 429:
+                retry_after = resp.headers.get("Retry-After")
+                raise MagmaRateLimited(float(retry_after) if retry_after and retry_after.isdigit() else None,
+                                       _message(resp))
+            boleh_retry = galat is not None or (resp is not None and resp.status_code >= 500)
+            if boleh_retry and nama != "login" and percobaan < len(RETRY_DELAYS_S):
+                await asyncio.sleep(RETRY_DELAYS_S[percobaan])
+                percobaan += 1
+                continue
+            if galat is not None:
+                raise MagmaError(f"jaringan ke MAGMA gagal: {galat}") from galat
+            return resp  # type: ignore[return-value]
 
-    def _normalize_record(self, raw: dict[str, Any]) -> dict[str, Any] | None:
-        kode = str(raw.get("ga_code") or raw.get("kode_gunung") or raw.get("code") or "").strip().upper()
-        nama = str(raw.get("ga_nama_gapi") or raw.get("nama") or raw.get("name") or "").strip()
-        lon = raw.get("ga_lon_gapi") or raw.get("lon") or raw.get("longitude")
-        lat = raw.get("ga_lat_gapi") or raw.get("lat") or raw.get("latitude")
-        if not kode or not nama or lon is None or lat is None:
-            return None
+    # ----------------------------------------------------------------- Token
+    async def _token_row(self) -> dict[str, Any] | None:
+        async with get_pool().connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT token, login_pada, percobaan_login_pada, kedaluwarsa_pada FROM simpul.token_magma WHERE id = 1;"
+            )
+            return await cur.fetchone()
 
-        level, status_label = parse_level_aktivitas(
-            raw.get("ga_status") or raw.get("level_aktivitas") or raw.get("status_aktivitas")
-        )
-        rekomendasi = str(raw.get("rekomendasi") or raw.get("ga_rekomendasi") or "").strip() or None
-        radius_km = float(raw.get("radius_bahaya_km") or extract_radius_km(rekomendasi, level))
-        elev = raw.get("ga_elev_gapi") or raw.get("elevasi_mdpl")
-
-        return {
-            "kode_gunung": kode,
-            "nama": nama if nama.lower().startswith("gunung") else f"Gunung {nama}",
-            "provinsi": str(raw.get("ga_prov_gapi") or raw.get("provinsi") or ""),
-            "kabupaten": str(raw.get("ga_kab_gapi") or raw.get("kabupaten") or ""),
-            "elevasi_mdpl": int(float(elev)) if elev is not None and str(elev).strip() else None,
-            "level_aktivitas": level,
-            "status_aktivitas": status_label,
-            "radius_bahaya_km": radius_km,
-            "rekomendasi": rekomendasi,
-            "laporan_terakhir": str(raw.get("laporan_terakhir") or raw.get("ga_keterangan") or "").strip() or None,
-            "lon": float(lon),
-            "lat": float(lat),
-            "payload_mentah": raw,
-        }
-
-    async def sync_to_postgis(self) -> dict[str, Any]:
-        """Menyinkronkan data gunung api MAGMA ke `simpul.gunung_api`."""
-        upstream_items = await self.fetch_volcanoes_upstream()
-        if not upstream_items:
-            logger.info("Sinkronisasi MAGMA: tidak ada pembaruan upstream (mode offline/fallback lokal aktif).")
-            return {"status": "fallback_local", "updated": 0, "synced_at": datetime.now(timezone.utc).isoformat()}
-
-        normalized = [rec for raw in upstream_items if (rec := self._normalize_record(raw)) is not None]
-        if not normalized:
-            return {"status": "empty_normalized", "updated": 0, "synced_at": datetime.now(timezone.utc).isoformat()}
-
-        pool = get_pool()
-        async with pool.connection() as conn:
+    async def _exec(self, sql: str, params: tuple) -> None:
+        async with get_pool().connection() as conn:
             async with conn.cursor() as cur:
-                for rec in normalized:
-                    await cur.execute(
-                        """
-                        INSERT INTO simpul.gunung_api (
-                            kode_gunung, nama, provinsi, kabupaten, elevasi_mdpl,
-                            level_aktivitas, status_aktivitas, radius_bahaya_km,
-                            rekomendasi, laporan_terakhir, waktu_laporan, sumber,
-                            payload_mentah, geom, diperbarui_pada
-                        ) VALUES (
-                            %(kode_gunung)s, %(nama)s, %(provinsi)s, %(kabupaten)s, %(elevasi_mdpl)s,
-                            %(level_aktivitas)s, %(status_aktivitas)s, %(radius_bahaya_km)s,
-                            %(rekomendasi)s, %(laporan_terakhir)s, NOW(), 'MAGMA Indonesia',
-                            %(payload_mentah)s, ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326), NOW()
-                        )
-                        ON CONFLICT (kode_gunung) DO UPDATE SET
-                            nama = EXCLUDED.nama,
-                            provinsi = COALESCE(NULLIF(EXCLUDED.provinsi, ''), simpul.gunung_api.provinsi),
-                            kabupaten = COALESCE(NULLIF(EXCLUDED.kabupaten, ''), simpul.gunung_api.kabupaten),
-                            elevasi_mdpl = COALESCE(EXCLUDED.elevasi_mdpl, simpul.gunung_api.elevasi_mdpl),
-                            level_aktivitas = EXCLUDED.level_aktivitas,
-                            status_aktivitas = EXCLUDED.status_aktivitas,
-                            radius_bahaya_km = EXCLUDED.radius_bahaya_km,
-                            rekomendasi = COALESCE(EXCLUDED.rekomendasi, simpul.gunung_api.rekomendasi),
-                            laporan_terakhir = COALESCE(EXCLUDED.laporan_terakhir, simpul.gunung_api.laporan_terakhir),
-                            waktu_laporan = NOW(),
-                            sumber = 'MAGMA Indonesia',
-                            payload_mentah = EXCLUDED.payload_mentah,
-                            geom = EXCLUDED.geom,
-                            diperbarui_pada = NOW();
-                        """,
-                        {**rec, "payload_mentah": Jsonb(rec["payload_mentah"])},
-                    )
+                await cur.execute(sql, params)
             await conn.commit()
 
-        logger.info("Sinkronisasi MAGMA berhasil memperbarui %d gunung api.", len(normalized))
-        return {"status": "synced", "updated": len(normalized), "synced_at": datetime.now(timezone.utc).isoformat()}
+    async def _invalidate_token(self) -> None:
+        await self._exec("UPDATE simpul.token_magma SET kedaluwarsa_pada = NOW() WHERE id = %s;", (1,))
+
+    async def ensure_token(self, force_login: bool = False) -> str | None:
+        """Pakai token tersimpan; login hanya bila perlu DAN percobaan login terakhir >= 1 jam lalu."""
+        row = await self._token_row()
+        now = datetime.now(timezone.utc)
+        if (
+            row and row["token"] and not force_login
+            and row["kedaluwarsa_pada"] and row["kedaluwarsa_pada"] > now + timedelta(minutes=2)
+        ):
+            return str(row["token"])
+
+        if not (self.settings.magma_app_id and self.settings.magma_secret_key):
+            logger.warning("MAGMA_APP_ID / MAGMA_SECRET_KEY kosong; sinkronisasi MAGMA dilewati.")
+            return None
+
+        last = row["percobaan_login_pada"] if row else None
+        if last and now - last < LOGIN_COOLDOWN:
+            logger.warning("Login MAGMA ditunda: percobaan terakhir %s (< 1 jam).", last.isoformat())
+            return None
+
+        await self._exec(
+            """
+            INSERT INTO simpul.token_magma (id, percobaan_login_pada) VALUES (1, %s)
+            ON CONFLICT (id) DO UPDATE SET percobaan_login_pada = EXCLUDED.percobaan_login_pada;
+            """,
+            (now,),
+        )
+        try:
+            resp = await self._call(
+                "login",
+                params={"app_id": self.settings.magma_app_id, "secret_key": self.settings.magma_secret_key},
+            )
+        except MagmaRateLimited as exc:
+            logger.warning("Login MAGMA dibatasi (429): %s", exc)
+            return None
+        if resp.status_code != 200:
+            logger.error("Login MAGMA gagal HTTP %s: %s", resp.status_code, _message(resp))
+            return None
+        body = resp.json()
+        token = body.get("token")
+        if not token:
+            logger.error("Respons login MAGMA tidak memuat field 'token'.")
+            return None
+        expires_at = parse_expired_at(body.get("expired_at"))
+        await self._exec(
+            "UPDATE simpul.token_magma SET token = %s, login_pada = %s, kedaluwarsa_pada = %s WHERE id = 1;",
+            (str(token), now, expires_at),
+        )
+        logger.info("Login MAGMA sukses; token berlaku sampai %s (sisa %s hari).",
+                    expires_at.isoformat(), body.get("days_remaining"))
+        return str(token)
+
+    async def _get_json(self, nama: str, token: str) -> Any:
+        resp = await self._call(nama, token=token)
+        if resp.status_code == 401:
+            await self._invalidate_token()
+            raise MagmaError(f"{nama}: token ditolak (401)")
+        if resp.status_code != 200:
+            raise MagmaError(f"{nama}: HTTP {resp.status_code} {_message(resp)}")
+        return resp.json()
+
+    # ------------------------------------------------------------------ Sync
+    async def _ambil(self, nama: str, token: str | None) -> tuple[Any, bool]:
+        """Ambil satu endpoint: pakai cache segar; bila tarikan gagal, pakai cache basi (<= 24 jam)."""
+        cache = await cache_ambil(nama)
+        if cache and cache["segar"]:
+            return cache["body"], True
+        try:
+            if not token:
+                raise MagmaError("tidak ada token MAGMA")
+            body = await self._get_json(nama, token)
+        except MagmaError as exc:
+            if cache:
+                logger.warning("%s gagal (%s); memakai cache basi dari %s.", nama, exc, cache["diambil_pada"])
+                return cache["body"], False
+            raise
+        await cache_simpan(
+            nama, None, body,
+            segar_s=self.settings.magma_cache_ttl_seconds, basi_s=self.settings.magma_basi_maks_seconds,
+        )
+        return body, True
+
+    async def sync_to_postgis(self) -> dict[str, Any]:
+        """Tarik MAGMA, simpan baris status baru hanya bila waktu pembaruan MAGMA berubah."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        token: str | None = None
+        segar_semua = True
+        try:
+            cache_list = await cache_ambil("gunung_api_list")
+            if not (cache_list and cache_list["segar"]):
+                token = await self.ensure_token()
+            data = {}
+            for nama in ("gunung_api_list", "gunung_api_status", "gunung_api_var"):
+                data[nama], segar = await self._ambil(nama, token)
+                segar_semua = segar_semua and segar
+        except MagmaError as exc:
+            logger.warning("Sinkronisasi MAGMA gagal: %s (data lama tetap dilayani).", exc)
+            return {"status": "gagal", "detail": str(exc), "baru": 0, "synced_at": now_iso}
+
+        labels = build_status_labels(data["gunung_api_status"])
+        var_index = build_var_index(data["gunung_api_var"])
+        records = [r for raw in (data["gunung_api_list"] or []) if (r := normalize_record(raw, labels, var_index))]
+
+        baru: list[str] = []
+        async with get_pool().connection() as conn:
+            async with conn.cursor() as cur:
+                for rec in records:
+                    await cur.execute(
+                        """
+                        INSERT INTO simpul.gunung_api_status (
+                            kode_gunung, nama, status_mentah, level_angka, rekomendasi, kabupaten, provinsi,
+                            elevasi_m, waktu_pembaruan_magma, berlaku_sejak, diambil_pada, payload, geom
+                        ) VALUES (
+                            %(kode_gunung)s, %(nama)s, %(status_mentah)s, %(level_angka)s, %(rekomendasi)s,
+                            %(kabupaten)s, %(provinsi)s, %(elevasi_m)s, %(waktu_pembaruan_magma)s,
+                            %(berlaku_sejak)s, NOW(), %(payload)s,
+                            CASE WHEN %(lon)s::float8 IS NULL THEN NULL
+                                 ELSE ST_SetSRID(ST_MakePoint(%(lon)s, %(lat)s), 4326) END
+                        )
+                        ON CONFLICT (kode_gunung, waktu_pembaruan_magma) DO UPDATE SET
+                            diambil_pada = NOW()
+                        RETURNING (xmax = 0) AS baru;
+                        """,
+                        {**rec, "payload": Jsonb(rec["payload"])},
+                    )
+                    row = await cur.fetchone()
+                    if row and row["baru"]:
+                        baru.append(rec["kode_gunung"])
+            await conn.commit()
+
+        logger.info("Sinkronisasi MAGMA: %d gunung, %d pembaruan baru.", len(records), len(baru))
+        return {"status": "synced" if segar_semua else "basi", "gunung": len(records), "baru": len(baru),
+                "kode_baru": baru[:20], "synced_at": now_iso}
+
+
+def _message(resp: httpx.Response) -> str:
+    try:
+        return str(resp.json().get("message", ""))[:200]
+    except Exception:
+        return resp.text[:200]

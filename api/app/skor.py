@@ -1,145 +1,134 @@
-"""Mesin perhitungan skor kerentanan ruas jalan, risiko desa, dan dampak simulasi SIMPUL."""
+"""
+Paparan bahaya dan skor prioritas ruas (Langkah 6).
+
+S = w_p·N(ln(1+P)) + w_f·N(F) + w_h·H + w_d·N(D) + w_j·J
+
+P = penduduk terisolasi bila ruas putus, F = jumlah bobot_kritis fasilitas terputus
+(jenis terpilih), H = paparan bahaya 0–1, D = tambahan orang-jam (ruas bukan bridge),
+J = 1 bila jembatan fisik. N = normalisasi min–max atas semua ruas (0 bila semua sama).
+
+Skor ini alat bantu memilah buatan SIMPUL, bukan metode resmi PVMBG atau BNPB.
+"""
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
+from typing import Any, Iterable, Sequence
 
-LEVEL_AKTIVITAS_BOBOT: dict[int, float] = {
-    1: 0.40,  # Level I (Normal)
-    2: 0.65,  # Level II (Waspada)
-    3: 0.85,  # Level III (Siaga)
-    4: 1.00,  # Level IV (Awas)
+BOBOT_DEFAULT = {"pop": 0.35, "faskes": 0.20, "bahaya": 0.20, "detour": 0.15, "jembatan": 0.10}
+
+# Paparan bahaya per jenis zona: b(z); m(z) = level/4 untuk zona gunung api [ASUMSI]
+B_ZONA = {
+    ("radius_rekomendasi", None): 1.0,
+    ("krb_gunungapi", 3): 1.0,
+    ("krb_gunungapi", 2): 0.6,
+    ("krb_gunungapi", 1): 0.3,
+    ("gerakan_tanah", 3): 0.8,
+    ("gerakan_tanah", 2): 0.5,
+    ("gerakan_tanah", 1): 0.2,
 }
 
-
-def clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
-    return max(low, min(high, value))
+RADIUS_DEFAULT_KM = {1: 0.0, 2: 1.0, 3: 3.0, 4: 6.0}
 
 
-def classify_kerentanan(skor: float) -> str:
-    """Klasifikasi standar 4 tingkat kerentanan SIMPUL (0–100)."""
-    if skor >= 75.0:
-        return "kritis"
-    if skor >= 50.0:
-        return "tinggi"
-    if skor >= 25.0:
-        return "sedang"
-    return "rendah"
+def b_zona(jenis: str, tingkat: int | None) -> float:
+    if jenis == "radius_rekomendasi":
+        return 1.0
+    return B_ZONA.get((jenis, tingkat), 0.0)
 
 
-def hitung_skor_bahaya_gunung(
-    jarak_gunung_m: float | None,
-    radius_bahaya_km: float = 3.0,
-    level_aktivitas: int = 1,
-) -> float:
-    """Menghitung skor paparan bahaya gunung api (0–100) berdasarkan jarak & status MAGMA."""
-    if jarak_gunung_m is None or jarak_gunung_m < 0:
-        return 0.0
-    radius_m = max(radius_bahaya_km, 2.0) * 1000.0
-    peluruhan = max(0.0, 1.0 - (jarak_gunung_m / (radius_m * 3.0)))
-    bobot_level = LEVEL_AKTIVITAS_BOBOT.get(int(level_aktivitas), 0.5)
-    return round(clamp(peluruhan * bobot_level * 100.0), 2)
+def m_zona(jenis: str, level: int | None) -> float:
+    if jenis == "gerakan_tanah":
+        return 1.0
+    if level is None:
+        return 1.0  # parse gagal → konservatif
+    return max(0.0, min(1.0, level / 4.0))
 
 
-@dataclass(frozen=True)
-class SkorKerentananRuas:
-    skor_total: float
-    kelas: str
-    komponen_populasi: float
-    komponen_bahaya_gunung: float
-    komponen_topologi: float
-    komponen_detour: float
+def radius_rekomendasi_km(rekomendasi: str | None, level: int | None) -> float:
+    """
+    Radius umum dari teks rekomendasi MAGMA.
 
-    def as_dict(self) -> dict[str, float | str]:
-        return {
-            "skor_kerentanan": self.skor_total,
-            "kelas_kerentanan": self.kelas,
-            "komponen": {
-                "populasi_terisolasi": self.komponen_populasi,
-                "bahaya_gunung_api": self.komponen_bahaya_gunung,
-                "kritikalitas_topologi": self.komponen_topologi,
-                "penambahan_jarak_detour": self.komponen_detour,
-            },
+    Prioritas: angka yang didahului kata "radius" (radius umum dari puncak/kawah). Jarak
+    sektoral ("sejauh 7 km ke arah ...") tidak dipakai untuk lingkaran agar tidak melebih-lebihkan
+    zona ke segala arah; bila tidak ada kata radius, pakai jarak terbesar yang disebut. Bila
+    teks kosong, pakai radius default per level. [ASUMSI]
+    """
+    if rekomendasi:
+        teks = rekomendasi.lower().replace(",", ".")
+        radius = [float(x) for x in re.findall(r"radius[^0-9\n]{0,25}(\d+(?:\.\d+)?)\s*(?:km|kilometer)", teks)]
+        radius = [r for r in radius if 0.2 <= r <= 30]
+        if radius:
+            return max(radius)
+        semua = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*(?:km|kilometer)", teks)]
+        semua = [r for r in semua if 0.2 <= r <= 30]
+        if semua:
+            return max(semua)
+    return RADIUS_DEFAULT_KM.get(level or 1, 0.0)
+
+
+def normalisasi_bobot(bobot: dict[str, float] | None) -> dict[str, float]:
+    b = dict(BOBOT_DEFAULT)
+    if bobot:
+        for k, v in bobot.items():
+            if k in b and v is not None:
+                if v < 0:
+                    raise ValueError(f"bobot {k} negatif")
+                b[k] = float(v)
+    total = sum(b.values())
+    if total <= 0:
+        raise ValueError("jumlah bobot harus > 0")
+    return {k: v / total for k, v in b.items()}
+
+
+def _minmax(values: Sequence[float]) -> tuple[float, float]:
+    if not values:
+        return 0.0, 0.0
+    return min(values), max(values)
+
+
+def _n(x: float, lo: float, hi: float) -> float:
+    return 0.0 if hi <= lo else (x - lo) / (hi - lo)
+
+
+@dataclass
+class KomponenRuas:
+    ruas_id: int
+    P: float
+    F_per_jenis: dict[str, float]
+    H: float
+    D: float
+    J: float
+
+
+def hitung_skor(
+    baris: Iterable[KomponenRuas],
+    bobot: dict[str, float] | None = None,
+    jenis_faskes: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Hitung skor semua ruas lalu urutkan (seri diurutkan menurut P)."""
+    w = normalisasi_bobot(bobot)
+    jenis = set(jenis_faskes) if jenis_faskes else None
+    data = list(baris)
+    lnP = [math.log1p(max(r.P, 0.0)) for r in data]
+    F = [sum(v for j, v in r.F_per_jenis.items() if jenis is None or j in jenis) for r in data]
+    D = [max(r.D, 0.0) for r in data]
+    (pl, ph), (fl, fh), (dl, dh) = _minmax(lnP), _minmax(F), _minmax(D)
+
+    out = []
+    for r, lp, f, d in zip(data, lnP, F, D):
+        komp = {
+            "pop": _n(lp, pl, ph),
+            "faskes": _n(f, fl, fh),
+            "bahaya": max(0.0, min(1.0, r.H)),
+            "detour": _n(d, dl, dh),
+            "jembatan": 1.0 if r.J else 0.0,
         }
-
-
-def hitung_skor_kerentanan_ruas(
-    *,
-    jiwa_terisolasi: int,
-    total_populasi_aoi: int,
-    delta_jarak_rata_m: float,
-    is_jembatan_kritis: bool,
-    is_jembatan_fisik: bool,
-    betweenness_norm: float,
-    jarak_gunung_m: float | None,
-    radius_bahaya_km: float = 3.0,
-    level_aktivitas: int = 1,
-) -> SkorKerentananRuas:
-    """Menghitung skor kerentanan komposit ruas jalan (skala 0–100)."""
-    denom_pop = max(int(total_populasi_aoi), 1)
-    komp_pop = round(clamp((max(jiwa_terisolasi, 0) / denom_pop) * 300.0), 2)
-    komp_detour = round(clamp((max(delta_jarak_rata_m, 0.0) / 8000.0) * 100.0), 2)
-
-    if is_jembatan_kritis:
-        komp_topo = 100.0
-    elif is_jembatan_fisik:
-        komp_topo = round(clamp(max(65.0, betweenness_norm)), 2)
-    else:
-        komp_topo = round(clamp(betweenness_norm), 2)
-
-    komp_bahaya = hitung_skor_bahaya_gunung(
-        jarak_gunung_m=jarak_gunung_m,
-        radius_bahaya_km=radius_bahaya_km,
-        level_aktivitas=level_aktivitas,
-    )
-
-    total = round(
-        clamp(
-            0.35 * komp_pop
-            + 0.25 * komp_bahaya
-            + 0.25 * komp_topo
-            + 0.15 * komp_detour
-        ),
-        2,
-    )
-    return SkorKerentananRuas(
-        skor_total=total,
-        kelas=classify_kerentanan(total),
-        komponen_populasi=komp_pop,
-        komponen_bahaya_gunung=komp_bahaya,
-        komponen_topologi=komp_topo,
-        komponen_detour=komp_detour,
-    )
-
-
-def hitung_skor_skenario_simulasi(
-    *,
-    jiwa_terisolasi: int,
-    jiwa_terdampak_detour: int,
-    total_populasi_aoi: int,
-    fasilitas_terputus: int,
-    delta_jarak_rata_m: float,
-    tambahan_komponen_terpisah: int,
-) -> dict[str, float | str]:
-    """Menghitung skor dampak agregat (0–100) dari skenario pemutusan multi-ruas."""
-    denom_pop = max(int(total_populasi_aoi), 1)
-    rasio_isolasi = clamp((max(jiwa_terisolasi, 0) / denom_pop) * 260.0)
-    rasio_detour_pop = clamp((max(jiwa_terdampak_detour, 0) / denom_pop) * 120.0)
-    penalti_detour = clamp((max(delta_jarak_rata_m, 0.0) / 10000.0) * 100.0)
-    penalti_faskes = clamp(max(fasilitas_terputus, 0) * 25.0)
-    penalti_fragmentasi = clamp(max(tambahan_komponen_terpisah, 0) * 20.0)
-
-    skor = round(
-        clamp(
-            0.40 * rasio_isolasi
-            + 0.15 * rasio_detour_pop
-            + 0.20 * penalti_detour
-            + 0.15 * penalti_faskes
-            + 0.10 * penalti_fragmentasi
-        ),
-        2,
-    )
-    return {
-        "skor_dampak_skenario": skor,
-        "kelas_dampak": classify_kerentanan(skor),
-    }
+        skor = sum(w[k] * komp[k] for k in w)
+        out.append({"ruas_id": r.ruas_id, "skor": skor, "komponen": komp, "P": r.P, "F": f, "D": d})
+    out.sort(key=lambda x: (-x["skor"], -x["P"]))
+    for i, x in enumerate(out, 1):
+        x["peringkat"] = i
+    return out

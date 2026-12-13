@@ -21,7 +21,7 @@ WORKDIR /etl
 COPY requirements.txt /etl/requirements.txt
 RUN pip install --upgrade pip && pip install -r /etl/requirements.txt
 
-COPY 01_osm_graf.py 02_desa_populasi.py 03_fasilitas.py 04_dampak_skor.py /etl/
+COPY common.py aoi.json 01_osm_graf.py 02_desa_populasi.py 03_fasilitas.py 04_dampak_skor.py /etl/
 
 # Default: jalankan seluruh urutan ETL 01 -> 04 secara berurutan
 CMD ["sh", "-c", "python 01_osm_graf.py && python 02_desa_populasi.py && python 03_fasilitas.py && python 04_dampak_skor.py"]

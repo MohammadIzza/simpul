@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.db import cache_purge_expired
+from app.analisis import perbarui_bahaya_dan_skor, state
 from app.magma_client import MagmaClient
 from app.settings import Settings
 
@@ -22,8 +24,21 @@ async def _job_sync_magma(settings: Settings) -> None:
         client = MagmaClient(settings)
         result = await client.sync_to_postgis()
         logger.info("Tugas terjadwal sync MAGMA selesai: %s", result)
+        # Status gunung di AOI berubah → perbarui zona radius, paparan bahaya, dan skor
+        if result.get("baru") and await gunung_aoi_berubah(result.get("kode_baru") or []):
+            await perbarui_bahaya_dan_skor()
     except Exception as exc:
         logger.exception("Kesalahan saat sinkronisasi MAGMA terjadwal: %s", exc)
+
+
+async def gunung_aoi_berubah(kode_baru: list[str]) -> bool:
+    if not state.prioritas:
+        return False
+    from app.db import get_pool
+
+    async with get_pool().connection() as conn, conn.cursor() as cur:
+        await cur.execute("SELECT 1 FROM simpul.aoi WHERE kode_gunung = ANY(%s) LIMIT 1;", (kode_baru,))
+        return await cur.fetchone() is not None
 
 
 async def _job_purge_cache() -> None:
@@ -46,10 +61,13 @@ def start_scheduler(settings: Settings) -> AsyncIOScheduler:
         trigger=IntervalTrigger(minutes=max(settings.magma_sync_interval_minutes, 1)),
         args=[settings],
         id="sync_magma_gunung_api",
+        # Jalan sekali saat start; token tersimpan di DB dipakai ulang (tanpa login baru)
+        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=10),
         name="Sinkronisasi Status Gunung Api MAGMA Indonesia",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=120,  # muat graf (~50 s) bisa menunda event loop saat start
     )
     scheduler.add_job(
         _job_purge_cache,
@@ -59,6 +77,7 @@ def start_scheduler(settings: Settings) -> AsyncIOScheduler:
         replace_existing=True,
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=120,  # muat graf (~50 s) bisa menunda event loop saat start
     )
     scheduler.start()
     _scheduler = scheduler
