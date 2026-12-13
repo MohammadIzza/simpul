@@ -18,6 +18,8 @@ REFERNSI-DESIGN/
 data/
 *.osm.pbf
 *.pbf
+# ...kecuali glyph font peta (wajib ada agar label basemap tampil)
+!web/vendor/fonts/**/*.pbf
 *.tif
 *.tiff
 *.gpkg
