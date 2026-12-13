@@ -1,0 +1,9 @@
+pyrosm==0.29.1
+osmnx
+geopandas>=1.0
+shapely>=2.0
+rasterio
+sqlalchemy
+geoalchemy2
+networkx
+psycopg[binary]

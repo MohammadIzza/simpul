@@ -1,0 +1,126 @@
+# ==============================================================================
+# SIMPUL — Sistem Analisis Keterputusan Jaringan Jalan & Data Gunung Api MAGMA
+# Arsitektur: 3 kontainer runtime (db, api, web) + 1 kontainer offline (etl)
+# 100% Open-Source & Gratis (Tanpa Redis, tanpa tile server eksternal berbayar)
+# ==============================================================================
+
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: simpul-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-simpul}
+      POSTGRES_USER: ${POSTGRES_USER:-simpul}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-simpul_dev_password}
+      TZ: ${TZ:-Asia/Jakarta}
+    volumes:
+      - simpul_pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - simpul_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-simpul} -d ${POSTGRES_DB:-simpul}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: simpul-api
+    restart: unless-stopped
+    # Tidak mengekspos port ke host luar — hanya diakses internal oleh kontainer web
+    expose:
+      - "8000"
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-simpul}:${POSTGRES_PASSWORD:-simpul_dev_password}@db:5432/${POSTGRES_DB:-simpul}
+      DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-2}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
+      MAGMA_BASE_URL: ${MAGMA_BASE_URL:-https://magma.esdm.go.id}
+      MAGMA_API_USERNAME: ${MAGMA_API_USERNAME:-}
+      MAGMA_API_PASSWORD: ${MAGMA_API_PASSWORD:-}
+      MAGMA_SYNC_INTERVAL_MINUTES: ${MAGMA_SYNC_INTERVAL_MINUTES:-15}
+      MAGMA_CACHE_TTL_SECONDS: ${MAGMA_CACHE_TTL_SECONDS:-900}
+      MAGMA_TIMEOUT_SECONDS: ${MAGMA_TIMEOUT_SECONDS:-15}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-simpul-admin-dev-key}
+      TILE_CACHE_MAX_AGE: ${TILE_CACHE_MAX_AGE:-300}
+      TZ: ${TZ:-Asia/Jakarta}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - simpul_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  web:
+    image: nginx:1.27-alpine
+    container_name: simpul-web
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    volumes:
+      - ./web/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./web/index.html:/usr/share/nginx/html/index.html:ro
+      - ./web/styles.css:/usr/share/nginx/html/styles.css:ro
+      - ./web/main.js:/usr/share/nginx/html/main.js:ro
+      - ./web/basemap:/usr/share/nginx/html/basemap:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - simpul_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/api/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  etl:
+    build:
+      context: ./etl
+      dockerfile: Dockerfile
+    container_name: simpul-etl
+    profiles:
+      - etl
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-simpul}:${POSTGRES_PASSWORD:-simpul_dev_password}@db:5432/${POSTGRES_DB:-simpul}
+      PG_DSN: postgresql://${POSTGRES_USER:-simpul}:${POSTGRES_PASSWORD:-simpul_dev_password}@db:5432/${POSTGRES_DB:-simpul}
+      DATA_DIR: /data
+      AOI_BBOX: ${AOI_BBOX:-110.20,-7.82,110.60,-7.45}
+      AOI_NAME: ${AOI_NAME:-Kawasan Gunung Merapi - Sleman}
+      OSM_PBF_FILE: ${OSM_PBF_FILE:-/data/aoi.osm.pbf}
+      DESA_GEOJSON_FILE: ${DESA_GEOJSON_FILE:-/data/desa.geojson}
+      WORLDPOP_TIF_FILE: ${WORLDPOP_TIF_FILE:-/data/worldpop.tif}
+      FASILITAS_GEOJSON_FILE: ${FASILITAS_GEOJSON_FILE:-/data/fasilitas.geojson}
+      TZ: ${TZ:-Asia/Jakarta}
+    volumes:
+      - ./data:/data
+      - ./web/basemap:/basemap
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - simpul_net
+
+networks:
+  simpul_net:
+    driver: bridge
+
+volumes:
+  simpul_pgdata:

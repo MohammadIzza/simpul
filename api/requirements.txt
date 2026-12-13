@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+pydantic-settings
+psycopg[binary,pool]>=3.3.10
+httpx
+networkx
+apscheduler>=3.11.3,<4
+orjson

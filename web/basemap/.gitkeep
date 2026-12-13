@@ -1,0 +1,2 @@
+# Letakkan berkas basemap lokal Protomaps (`aoi.pmtiles`) di direktori ini.
+# Berkas *.pmtiles diabaikan oleh Git agar repositori tetap ringan.

@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SIMPUL — Geospatial Disaster Impact Platform</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="page-shell">
+    <main class="platform-card">
+      <!-- TOP EXECUTIVE BANNER -->
+      <header class="platform-header">
+        <div class="brand-block">
+          <div class="brand-row">
+            <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="5" r="2.5"></circle>
+              <circle cx="5" cy="18" r="2.5"></circle>
+              <circle cx="19" cy="18" r="2.5"></circle>
+              <line x1="12" y1="7.5" x2="12" y2="12"></line>
+              <line x1="12" y1="12" x2="6.8" y2="16.2"></line>
+              <line x1="12" y1="12" x2="17.2" y2="16.2"></line>
+            </svg>
+            <h1>SIMPUL</h1>
+          </div>
+          <p class="brand-subtitle">Geospatial Disaster Impact Platform &bull; <span id="aoi-name">Memuat wilayah kajian…</span></p>
+        </div>
+
+        <div class="header-badges">
+          <span id="health-dot-pill" class="pill-health" title="Status API & PostGIS">
+            <span class="status-dot"></span>
+            <span id="health-text">Connecting</span>
+          </span>
+          <span class="pill-decision">Decision Support</span>
+        </div>
+      </header>
+
+      <!-- 3-COLUMN EXECUTIVE KPI STRIP -->
+      <section class="kpi-strip" aria-label="Ringkasan Dampak Geospasial">
+        <div class="kpi-col">
+          <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
+            <circle cx="9" cy="7" r="4"></circle>
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+          </svg>
+          <div id="kpi-exposed" class="kpi-number">-</div>
+          <div id="kpi-exposed-label" class="kpi-caption">Potentially exposed</div>
+        </div>
+
+        <div class="kpi-col">
+          <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="6" cy="19" r="3"></circle>
+            <path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"></path>
+            <circle cx="18" cy="5" r="3"></circle>
+          </svg>
+          <div id="kpi-critical-roads" class="kpi-number">-</div>
+          <div id="kpi-roads-label" class="kpi-caption">Critical roads</div>
+        </div>
+
+        <div class="kpi-col">
+          <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="3" width="16" height="18" rx="2"></rect>
+            <path d="M9 21v-4h6v4"></path>
+            <path d="M12 7v4"></path>
+            <path d="M10 9h4"></path>
+          </svg>
+          <div id="kpi-facilities" class="kpi-number">-</div>
+          <div id="kpi-facilities-label" class="kpi-caption">Facilities at risk</div>
+        </div>
+      </section>
+
+      <!-- MAIN BODY -->
+      <div class="platform-body">
+        <!-- SECTION: GEOSPATIAL RISK MAP -->
+        <section class="map-section">
+          <div class="section-header">
+            <h2>Geospatial Risk Map</h2>
+            <div class="section-header-right">
+              <span id="pmtiles-badge" class="pill-subtle">Satellite Imagery + PostGIS MVT</span>
+            </div>
+          </div>
+
+          <!-- MULTI-REGION INDONESIA SWITCHER -->
+          <div id="region-switcher-bar" class="region-switcher-bar" aria-label="Pilih Wilayah Kajian Indonesia">
+            <button type="button" class="region-pill active" data-region="ALL">Semua Indonesia</button>
+            <button type="button" class="region-pill" data-region="MER">Merapi &bull; Sleman</button>
+            <button type="button" class="region-pill" data-region="SEM">Semeru &bull; Lumajang</button>
+            <button type="button" class="region-pill" data-region="SIN">Sinabung &bull; Karo</button>
+            <button type="button" class="region-pill" data-region="KEL">Kelud &bull; Kediri/Blitar</button>
+            <button type="button" class="region-pill" data-region="AGU">Agung &bull; Karangasem</button>
+          </div>
+
+          <!-- EMBEDDED 3-PANE TACTICAL GIS WORKSPACE -->
+          <div class="gis-workbench">
+            <!-- LEFT DARK FILTER PANEL -->
+            <aside class="gis-left-pane">
+              <div class="gis-pane-head">
+                <div class="gis-cop-title">
+                  <span class="cop-icon">
+                    <svg viewBox="0 0 20 20" fill="currentColor" width="13" height="13"><path d="M10 2L2 6l8 4 8-4-8-4zm0 6.5L3.6 5.3 2 6.1l8 4 8-4-1.6-.8L10 8.5zm0 4L3.6 9.3 2 10.1l8 4 8-4-1.6-.8L10 12.5z"/></svg>
+                  </span>
+                  <span>Peta Situasi Bersama</span>
+                </div>
+                <span class="gis-mini-btn" id="btn-fit-aoi" title="Pusatkan peta ke wilayah kajian">Fokus AOI</span>
+              </div>
+
+              <div class="gis-scroll">
+                <div class="gis-filter-block">
+                  <div class="gis-block-label">Wilayah / Gunung Api</div>
+                  <select id="select-gunung-focus" class="gis-select">
+                    <option value="">Memuat gunung api…</option>
+                  </select>
+                </div>
+
+                <div class="gis-filter-block">
+                  <div class="gis-block-top">
+                    <span class="gis-block-title">Desa Rentan</span>
+                    <span id="left-desa-count" class="gis-count">0 desa</span>
+                  </div>
+                  <div class="gis-chip-group" id="filter-desa-risk">
+                    <button type="button" class="gis-pill active" data-risk="all">Semua</button>
+                    <button type="button" class="gis-pill" data-risk="kritis">Kritis</button>
+                    <button type="button" class="gis-pill" data-risk="tinggi">Tinggi</button>
+                  </div>
+                </div>
+
+                <div class="gis-filter-block">
+                  <div class="gis-block-top">
+                    <span class="gis-block-title">Ruas Jalan Kritis</span>
+                    <span id="left-ruas-count" class="gis-count">0 ruas</span>
+                  </div>
+                  <div class="gis-chip-group">
+                    <button type="button" id="btn-pick-mode" class="gis-pill active">Mode Klik Putus</button>
+                    <button type="button" id="btn-select-bridges" class="gis-pill">Pilih Jembatan</button>
+                  </div>
+                  <div id="selected-road-mini" class="gis-selected-note">Klik ruas di peta untuk memilih</div>
+                </div>
+
+                <div class="gis-filter-block">
+                  <div class="gis-block-top">
+                    <span class="gis-block-title">MAGMA Gunung Api</span>
+                    <span id="magma-level-pill" class="gis-level-tag">-</span>
+                  </div>
+                  <p id="magma-summary-text" class="gis-magma-desc">Memuat status PVMBG / MAGMA…</p>
+                  <button type="button" id="btn-sim-volcano" class="gis-action-btn" disabled>
+                    Simulasi Radius Bahaya
+                  </button>
+                </div>
+
+                <div class="gis-filter-block">
+                  <div class="gis-block-top">
+                    <span class="gis-block-title">Titik Evakuasi &amp; Layer</span>
+                    <label class="gis-check">
+                      <input type="checkbox" id="chk-fasilitas" checked />
+                      <span>Tampil</span>
+                    </label>
+                  </div>
+                  <div class="gis-legend-mini">
+                    <span><i class="lg-dot lg-kritis"></i>Kritis</span>
+                    <span><i class="lg-dot lg-tinggi"></i>Tinggi</span>
+                    <span><i class="lg-dot lg-sedang"></i>Sedang</span>
+                    <span><i class="lg-dot lg-rendah"></i>Rendah</span>
+                  </div>
+                </div>
+              </div>
+            </aside>
+
+            <!-- CENTER MAP CANVAS + TOP FLOATING TOOLBAR -->
+            <div class="gis-map-stage">
+              <div class="gis-map-toolbar" role="toolbar" aria-label="Alat Peta">
+                <button type="button" id="tb-select" class="tb-btn active" title="Klik ruas jalan di peta untuk simulasi putus">
+                  <span class="tb-dot"></span> Pilih Ruas
+                </button>
+                <button type="button" id="tb-volcano" class="tb-btn" title="Simulasikan semua ruas dalam radius bahaya gunung api aktif">
+                  Radius Bahaya
+                </button>
+                <button type="button" id="tb-route" class="tb-btn" title="Tampilkan rute evakuasi desa berisiko tertinggi">
+                  Rute Evakuasi
+                </button>
+                <button type="button" id="tb-reset" class="tb-btn tb-danger" title="Bersihkan simulasi dan sorotan">
+                  Reset
+                </button>
+              </div>
+
+              <div id="map"></div>
+
+              <div class="basemap-switcher" role="group" aria-label="Pilih Peta Dasar">
+                <button type="button" class="bm-btn active" data-basemap="satellite">Satelit</button>
+                <button type="button" class="bm-btn" data-basemap="dark">Dark</button>
+                <button type="button" class="bm-btn" data-basemap="osm">OSM</button>
+              </div>
+            </div>
+
+            <!-- RIGHT DARK STATUS TABLE PANEL -->
+            <aside class="gis-right-pane">
+              <div class="gis-right-tabs" role="tablist">
+                <button type="button" class="r-tab active" data-rtab="desa">Desa</button>
+                <button type="button" class="r-tab" data-rtab="ruas">Ruas Kritis</button>
+                <button type="button" class="r-tab" data-rtab="gunung">Gunung</button>
+              </div>
+
+              <div class="gis-table-header">
+                <span id="right-col-title">Wilayah / Desa</span>
+                <span>Status</span>
+              </div>
+
+              <div id="right-table-body" class="gis-table-body">
+                <div class="gis-empty">Memuat data spasial…</div>
+              </div>
+
+              <div class="gis-right-footer">
+                <span id="right-footer-info">Klik baris untuk fokus peta</span>
+              </div>
+            </aside>
+          </div>
+
+          <!-- LAYER PILLS BAR (EXACT MOCKUP STYLE) -->
+          <div class="layer-pills-bar" aria-label="Toggle Layer Peta">
+            <button type="button" class="layer-pill pill-hazard active" data-layer-pill="hazard">
+              Hazard zone
+            </button>
+            <button type="button" class="layer-pill pill-roads active" data-layer-pill="roads">
+              Road network
+            </button>
+            <button type="button" class="layer-pill pill-settlements active" data-layer-pill="settlements">
+              Settlements
+            </button>
+            <span class="layer-pills-hint">Klik tag untuk menyembunyikan/menampilkan layer PostGIS MVT</span>
+          </div>
+        </section>
+
+        <!-- SECTION: INFRASTRUCTURE SIMULATION & IMPACT ANALYSIS CARD -->
+        <section class="sim-card" aria-label="Infrastructure Simulation">
+          <div class="sim-card-top">
+            <h3>Infrastructure Simulation</h3>
+            <div class="sim-quick-controls">
+              <select id="quick-road-select" class="light-select" title="Pilih cepat ruas jalan untuk disimulasikan">
+                <option value="">+ Tambah ruas jalan ke simulasi…</option>
+              </select>
+              <select id="target-mode" class="light-select" title="Target aksesibilitas simulasi">
+                <option value="evakuasi">Target: Evakuasi &amp; Faskes</option>
+                <option value="faskes">Target: Khusus Faskes</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="sim-meta-rows">
+            <div class="sim-meta-row">
+              <span class="sim-meta-label">Selected infrastructure</span>
+              <div id="selected-infra-value" class="sim-meta-value">
+                <span class="muted-placeholder">Belum ada ruas dipilih (klik ruas di peta)</span>
+              </div>
+            </div>
+
+            <div class="sim-meta-row">
+              <span class="sim-meta-label">Simulation status</span>
+              <span id="sim-status-pill" class="status-pill status-normal">Normal operation</span>
+            </div>
+          </div>
+
+          <hr class="sim-divider" />
+
+          <div class="impact-block">
+            <h4>Impact Analysis</h4>
+            <ul class="impact-list">
+              <li>
+                <span class="impact-key">Potentially isolated settlements</span>
+                <span id="impact-settlements" class="impact-val">Pilih ruas jalan dan jalankan simulasi untuk menghitung desa terisolasi</span>
+              </li>
+              <li>
+                <span class="impact-key">Population affected</span>
+                <span id="impact-population" class="impact-val">-</span>
+              </li>
+              <li>
+                <span class="impact-key">Public facilities with reduced accessibility</span>
+                <span id="impact-facilities" class="impact-val">-</span>
+              </li>
+              <li>
+                <span class="impact-key">Alternative route availability</span>
+                <span id="impact-routes" class="impact-val">-</span>
+              </li>
+            </ul>
+          </div>
+
+          <div class="sim-footer-actions">
+            <button type="button" id="btn-run-sim" class="btn-run-sim" disabled>
+              Run Simulation
+            </button>
+            <button type="button" id="btn-reset-sim" class="btn-reset-sim hidden">
+              Reset
+            </button>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/pmtiles@3.2.0/dist/pmtiles.js"></script>
+  <script type="module" src="/main.js"></script>
+</body>
+</html>
