@@ -687,10 +687,24 @@ function aturInteraksi(map) {
   map.on("click", async (e) => {
     const kotak = [[e.point.x - 5, e.point.y - 5], [e.point.x + 5, e.point.y + 5]];
     const ruas = map.queryRenderedFeatures(kotak, { layers: ["ruas-line"] })[0];
-    if (ruas) return simulasi(Number(ruas.id ?? ruas.properties.ruas_id));
+    if (ruas) {
+      tampilkanPanelHasil();
+      return simulasi(Number(ruas.id ?? ruas.properties.ruas_id));
+    }
     const desa = map.queryRenderedFeatures(e.point, { layers: ["desa-fill"] })[0];
-    if (desa) return muatDesa(desa.properties.kode_desa);
+    if (desa) {
+      tampilkanPanelHasil();
+      return muatDesa(desa.properties.kode_desa);
+    }
   });
+}
+
+// Tata letak ponsel (satu kolom): panel hasil ada di bawah peta, jadi gulir ke sana setelah klik peta.
+const tataLetakPonsel = window.matchMedia("(max-width: 720px)");
+function tampilkanPanelHasil() {
+  if (!tataLetakPonsel.matches) return;
+  const panel = document.querySelector(".panel-right");
+  setTimeout(() => panel?.scrollIntoView({ behavior: "smooth", block: "start" }), 350);
 }
 
 /* ===================== awal ===================== */

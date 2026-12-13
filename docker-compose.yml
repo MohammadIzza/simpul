@@ -84,6 +84,8 @@ services:
       - ./web/main.js:/usr/share/nginx/html/main.js:ro
       - ./web/basemap:/usr/share/nginx/html/basemap:ro
       - ./web/vendor:/usr/share/nginx/html/vendor:ro
+      - ./web/ikon:/usr/share/nginx/html/ikon:ro
+      - ./web/ikon/favicon.ico:/usr/share/nginx/html/favicon.ico:ro
     depends_on:
       api:
         condition: service_healthy
