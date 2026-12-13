@@ -1,0 +1,12 @@
+[Unit]
+Description=SIMPUL auto-deploy dari origin/main
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=skripsi
+Group=docker
+Environment=HOME=/home/skripsi
+ExecStart=/home/skripsi/simpul/deploy/auto-deploy.sh
+TimeoutStartSec=20min

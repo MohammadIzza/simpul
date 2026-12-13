@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: api/requirements.txt
+
+      - name: Pasang dependensi API
+        run: pip install -r api/requirements.txt
+
+      - name: Uji kendala arsitektur dan aturan MAGMA
+        working-directory: api
+        run: python -m unittest tests.test_constraints tests.test_magma -v
+
+      - name: Validasi docker-compose.yml
+        run: docker compose -f docker-compose.yml config --quiet
+        env:
+          POSTGRES_PASSWORD: ci
+          ADMIN_TOKEN: ci
+
+      - name: Build image API
+        run: docker build -t simpul-api:ci api
